@@ -6,8 +6,9 @@ import Logo from './Logo';
 import { useCart } from '@/context/CartContext';
 import NotificationBell from './NotificationBell';
 import AccountIcon from './AccountIcon';
+import type { Category } from '@/config/categories';
 
-export default function Header() {
+export default function Header({ categories = [] }: { categories?: Category[] }) {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const { cartCount, isHydrated } = useCart();
   const pathname = usePathname();
@@ -37,8 +38,9 @@ export default function Header() {
             <ul>
               <li><Link href="/">Home</Link></li>
               <li><Link href="/products">All Products</Link></li>
-              <li><Link href="/categories/sample-keychain">Keychains</Link></li>
-              <li><Link href="/categories/jjj">Etinity</Link></li>
+              {categories.map(category => (
+                <li key={category.id}><Link href={`/categories/${category.slug}`}>{category.title}</Link></li>
+              ))}
               <li><Link href="/about">About Us</Link></li>
               <li><Link href="/contact">Contact</Link></li>
             </ul>

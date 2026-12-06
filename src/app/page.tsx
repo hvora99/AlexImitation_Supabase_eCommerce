@@ -50,26 +50,24 @@ export default async function Home() {
             </div>
           ) : (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '2rem' }}>
-              <Link href="/categories/sample-keychain" className="category-image-card">
-                <div className="category-image-wrapper">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src="/images/categories/category02.png" alt="Keychains" />
-                </div>
-                <div className="category-image-caption">
-                  <h3>Keychains</h3>
-                  <span>Explore Collection &rarr;</span>
-                </div>
-              </Link>
-              <Link href="/categories/jjj" className="category-image-card">
-                <div className="category-image-wrapper">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src="/images/categories/category01.png" alt="Etinity" />
-                </div>
-                <div className="category-image-caption">
-                  <h3>Etinity Stationery</h3>
-                  <span>Explore Collection &rarr;</span>
-                </div>
-              </Link>
+              {categories.map((category) => (
+                <Link key={category.id} href={`/categories/${category.slug}`} className="category-image-card">
+                  <div className="category-image-wrapper">
+                    {category.imageUrl ? (
+                      /* eslint-disable-next-line @next/next/no-img-element */
+                      <img src={category.imageUrl} alt={category.title} />
+                    ) : (
+                      <div style={{ width: '100%', height: '100%', backgroundColor: 'var(--color-bg-cream)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                        <span style={{ color: 'var(--color-primary-dark)', opacity: 0.5 }}>{category.title}</span>
+                      </div>
+                    )}
+                  </div>
+                  <div className="category-image-caption">
+                    <h3>{category.title}</h3>
+                    <span>Explore Collection &rarr;</span>
+                  </div>
+                </Link>
+              ))}
             </div>
           )}
         </div>

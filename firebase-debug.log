@@ -1,0 +1,125 @@
+[debug] [2026-12-06T04:27:45.403Z] ----------------------------------------------------------------------
+[debug] [2026-12-06T04:27:45.406Z] Command:       C:\Program Files\nodejs\node.exe C:\Users\vorah\AppData\Roaming\npm\node_modules\firebase-tools\lib\bin\firebase.js init hosting
+[debug] [2026-12-06T04:27:45.406Z] CLI Version:   15.38.1
+[debug] [2026-12-06T04:27:45.407Z] Platform:      win32
+[debug] [2026-12-06T04:27:45.407Z] Node Version:  v24.17.0
+[debug] [2026-12-06T04:27:45.407Z] Detected Agent: unknown
+[debug] [2026-12-06T04:27:45.407Z] Time:          Sun Dec 06 2026 09:57:45 GMT+0530 (India Standard Time)
+[debug] [2026-12-06T04:27:45.407Z] ----------------------------------------------------------------------
+[debug] 
+[info] 
+     ######## #### ########  ######## ########     ###     ######  ########
+     ##        ##  ##     ## ##       ##     ##  ##   ##  ##       ##
+     ######    ##  ########  ######   ########  #########  ######  ######
+     ##        ##  ##    ##  ##       ##     ## ##     ##       ## ##
+     ##       #### ##     ## ######## ########  ##     ##  ######  ########
+
+You're about to initialize a Firebase project in this directory:
+
+  D:\Client\AlexImitation
+
+[info] 
+=== Project Setup
+[info] 
+[info] First, let's associate this project directory with a Firebase project.
+[info] You can create multiple project aliases by running firebase use --add, 
+[info] 
+[info] i  If you want to create a project in a Google Cloud organization or folder, please use "firebase projects:create" instead, and return to this command when you've created the project. 
+[debug] [2026-12-06T04:28:31.235Z] > command requires scopes: ["email","openid","https://www.googleapis.com/auth/cloudplatformprojects.readonly","https://www.googleapis.com/auth/firebase","https://www.googleapis.com/auth/cloud-platform"]
+[debug] [2026-12-06T04:28:31.236Z] > authorizing via signed-in user (avadhootalay@gmail.com)
+[debug] [2026-12-06T04:28:42.488Z] Checked if tokens are valid: false, expires at: 1789360726128
+[debug] [2026-12-06T04:28:42.489Z] Checked if tokens are valid: false, expires at: 1789360726128
+[debug] [2026-12-06T04:28:42.489Z] > refreshing access token with scopes: []
+[debug] [2026-12-06T04:28:42.491Z] >>> [apiv2][query] POST https://www.googleapis.com/oauth2/v3/token [none]
+[debug] [2026-12-06T04:28:42.491Z] >>> [apiv2][body] POST https://www.googleapis.com/oauth2/v3/token [omitted]
+[debug] [2026-12-06T04:28:42.751Z] <<< [apiv2][status] POST https://www.googleapis.com/oauth2/v3/token 200
+[debug] [2026-12-06T04:28:42.751Z] <<< [apiv2][body] POST https://www.googleapis.com/oauth2/v3/token [omitted]
+[debug] [2026-12-06T04:28:42.935Z] >>> [apiv2][query] POST https://firebase.googleapis.com/v1/projects:checkProjectId [none]
+[debug] [2026-12-06T04:28:42.935Z] >>> [apiv2][body] POST https://firebase.googleapis.com/v1/projects:checkProjectId {"proposedId":"alexecomerce"}
+[debug] [2026-12-06T04:28:43.879Z] <<< [apiv2][status] POST https://firebase.googleapis.com/v1/projects:checkProjectId 200
+[debug] [2026-12-06T04:28:43.879Z] <<< [apiv2][body] POST https://firebase.googleapis.com/v1/projects:checkProjectId {"projectIdStatus":"PROJECT_ID_UNAVAILABLE","suggestedProjectId":"alexecomerce-aec54"}
+[debug] [2026-12-06T04:29:27.124Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:29:27.124Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:29:27.125Z] >>> [apiv2][query] POST https://firebase.googleapis.com/v1/projects:checkProjectId [none]
+[debug] [2026-12-06T04:29:27.125Z] >>> [apiv2][body] POST https://firebase.googleapis.com/v1/projects:checkProjectId {"proposedId":"alexeImitationecommmerce"}
+[debug] [2026-12-06T04:29:27.777Z] <<< [apiv2][status] POST https://firebase.googleapis.com/v1/projects:checkProjectId 200
+[debug] [2026-12-06T04:29:27.778Z] <<< [apiv2][body] POST https://firebase.googleapis.com/v1/projects:checkProjectId {"projectIdStatus":"PROJECT_ID_NOT_VALID","suggestedProjectId":"alexeimitationecommmerce"}
+[debug] [2026-12-06T04:29:57.547Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:29:57.547Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:29:57.548Z] >>> [apiv2][query] POST https://firebase.googleapis.com/v1/projects:checkProjectId [none]
+[debug] [2026-12-06T04:29:57.548Z] >>> [apiv2][body] POST https://firebase.googleapis.com/v1/projects:checkProjectId {"proposedId":"alexImitationecommerce"}
+[debug] [2026-12-06T04:29:58.180Z] <<< [apiv2][status] POST https://firebase.googleapis.com/v1/projects:checkProjectId 200
+[debug] [2026-12-06T04:29:58.180Z] <<< [apiv2][body] POST https://firebase.googleapis.com/v1/projects:checkProjectId {"projectIdStatus":"PROJECT_ID_NOT_VALID","suggestedProjectId":"aleximitationecommerce"}
+[debug] [2026-12-06T04:30:14.363Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:30:14.363Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:30:14.364Z] >>> [apiv2][query] POST https://firebase.googleapis.com/v1/projects:checkProjectId [none]
+[debug] [2026-12-06T04:30:14.364Z] >>> [apiv2][body] POST https://firebase.googleapis.com/v1/projects:checkProjectId {"proposedId":"aleximitationecommerce"}
+[debug] [2026-12-06T04:30:15.093Z] <<< [apiv2][status] POST https://firebase.googleapis.com/v1/projects:checkProjectId 200
+[debug] [2026-12-06T04:30:15.093Z] <<< [apiv2][body] POST https://firebase.googleapis.com/v1/projects:checkProjectId {"projectIdStatus":"PROJECT_ID_AVAILABLE","suggestedProjectId":"aleximitationecommerce"}
+[debug] [2026-12-06T04:31:04.428Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:04.428Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:04.428Z] >>> [apiv2][query] POST https://cloudresourcemanager.googleapis.com/v1/projects [none]
+[debug] [2026-12-06T04:31:04.428Z] >>> [apiv2][body] POST https://cloudresourcemanager.googleapis.com/v1/projects {"projectId":"aleximitationecommerce","name":"aleximitationecommerce"}
+[debug] [2026-12-06T04:31:06.120Z] <<< [apiv2][status] POST https://cloudresourcemanager.googleapis.com/v1/projects 200
+[debug] [2026-12-06T04:31:06.120Z] <<< [apiv2][body] POST https://cloudresourcemanager.googleapis.com/v1/projects {"name":"operations/create_project.global.6355674574771454220"}
+[debug] [2026-12-06T04:31:06.121Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:06.121Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:06.121Z] >>> [apiv2][query] GET https://cloudresourcemanager.googleapis.com/v1/operations/create_project.global.6355674574771454220 [none]
+[debug] [2026-12-06T04:31:07.535Z] <<< [apiv2][status] GET https://cloudresourcemanager.googleapis.com/v1/operations/create_project.global.6355674574771454220 200
+[debug] [2026-12-06T04:31:07.536Z] <<< [apiv2][body] GET https://cloudresourcemanager.googleapis.com/v1/operations/create_project.global.6355674574771454220 {"name":"operations/create_project.global.6355674574771454220","metadata":{"@type":"type.googleapis.com/google.cloudresourcemanager.v1.ProjectCreationStatus","gettable":true,"ready":true},"done":true,"response":{"@type":"type.googleapis.com/google.cloudresourcemanager.v1.Project","projectNumber":"619046458086","projectId":"aleximitationecommerce","lifecycleState":"ACTIVE","name":"aleximitationecommerce","createTime":"2026-12-06T04:30:56.513Z"}}
+[debug] [2026-12-06T04:31:07.538Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:07.538Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:07.538Z] >>> [apiv2][query] POST https://firebase.googleapis.com/v1beta1/projects/aleximitationecommerce:addFirebase [none]
+[debug] [2026-12-06T04:31:11.465Z] <<< [apiv2][status] POST https://firebase.googleapis.com/v1beta1/projects/aleximitationecommerce:addFirebase 200
+[debug] [2026-12-06T04:31:11.465Z] <<< [apiv2][body] POST https://firebase.googleapis.com/v1beta1/projects/aleximitationecommerce:addFirebase {"name":"operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5"}
+[debug] [2026-12-06T04:31:11.465Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:11.465Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:11.465Z] >>> [apiv2][query] GET https://firebase.googleapis.com/v1beta1/operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5 [none]
+[debug] [2026-12-06T04:31:13.690Z] <<< [apiv2][status] GET https://firebase.googleapis.com/v1beta1/operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5 200
+[debug] [2026-12-06T04:31:13.690Z] <<< [apiv2][body] GET https://firebase.googleapis.com/v1beta1/operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5 {"name":"operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5"}
+[debug] [2026-12-06T04:31:14.200Z] [Add Firebase Poller] Retrying task index 0
+[debug] [2026-12-06T04:31:14.200Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:14.200Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:14.200Z] >>> [apiv2][query] GET https://firebase.googleapis.com/v1beta1/operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5 [none]
+[debug] [2026-12-06T04:31:15.504Z] <<< [apiv2][status] GET https://firebase.googleapis.com/v1beta1/operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5 200
+[debug] [2026-12-06T04:31:15.504Z] <<< [apiv2][body] GET https://firebase.googleapis.com/v1beta1/operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5 {"name":"operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5"}
+[debug] [2026-12-06T04:31:16.512Z] [Add Firebase Poller] Retrying task index 0
+[debug] [2026-12-06T04:31:16.513Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:16.513Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:16.513Z] >>> [apiv2][query] GET https://firebase.googleapis.com/v1beta1/operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5 [none]
+[debug] [2026-12-06T04:31:17.873Z] <<< [apiv2][status] GET https://firebase.googleapis.com/v1beta1/operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5 200
+[debug] [2026-12-06T04:31:17.873Z] <<< [apiv2][body] GET https://firebase.googleapis.com/v1beta1/operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5 {"name":"operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5"}
+[debug] [2026-12-06T04:31:19.880Z] [Add Firebase Poller] Retrying task index 0
+[debug] [2026-12-06T04:31:19.881Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:19.881Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:31:19.881Z] >>> [apiv2][query] GET https://firebase.googleapis.com/v1beta1/operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5 [none]
+[debug] [2026-12-06T04:31:20.957Z] <<< [apiv2][status] GET https://firebase.googleapis.com/v1beta1/operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5 200
+[debug] [2026-12-06T04:31:20.957Z] <<< [apiv2][body] GET https://firebase.googleapis.com/v1beta1/operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5 {"name":"operations/workflows/ODkxOGZhZWYtMjMxMi00ZmYxLWI1NjAtZjQwYWFkNTY3Zjc5","done":true,"response":{"@type":"type.googleapis.com/google.firebase.service.v1beta1.FirebaseProject","projectId":"aleximitationecommerce","projectNumber":"619046458086","displayName":"aleximitationecommerce","name":"projects/aleximitationecommerce","resources":{"hostingSite":"aleximitationecommerce"}}}
+[info] 
+[info] === Your Firebase project is ready! ===
+[info] 
+[info] Project information:
+[info]    - Project ID: aleximitationecommerce
+[info]    - Project Name: aleximitationecommerce
+[info] 
+[info] Firebase console is available at
+[info] https://console.firebase.google.com/project/aleximitationecommerce/overview
+[info] 
+=== Hosting Setup
+[info] 
+[debug] [2026-12-06T04:32:17.016Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:32:17.017Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:32:17.017Z] >>> [apiv2][query] GET https://serviceusage.googleapis.com/v1/projects/aleximitationecommerce/services/firebasehosting.googleapis.com [none]
+[debug] [2026-12-06T04:32:17.017Z] >>> [apiv2][(partial)header] GET https://serviceusage.googleapis.com/v1/projects/aleximitationecommerce/services/firebasehosting.googleapis.com  x-goog-user-project=aleximitationecommerce
+[debug] [2026-12-06T04:32:18.833Z] <<< [apiv2][status] GET https://serviceusage.googleapis.com/v1/projects/aleximitationecommerce/services/firebasehosting.googleapis.com 200
+[debug] [2026-12-06T04:32:18.833Z] <<< [apiv2][body] GET https://serviceusage.googleapis.com/v1/projects/aleximitationecommerce/services/firebasehosting.googleapis.com [omitted]
+[debug] [2026-12-06T04:32:18.840Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:32:18.840Z] Checked if tokens are valid: true, expires at: 1796534921751
+[debug] [2026-12-06T04:32:18.841Z] >>> [apiv2][query] GET https://firebase.googleapis.com/v1beta1/projects/aleximitationecommerce [none]
+[debug] [2026-12-06T04:32:19.505Z] <<< [apiv2][status] GET https://firebase.googleapis.com/v1beta1/projects/aleximitationecommerce 200
+[debug] [2026-12-06T04:32:19.505Z] <<< [apiv2][body] GET https://firebase.googleapis.com/v1beta1/projects/aleximitationecommerce {"projectId":"aleximitationecommerce","projectNumber":"619046458086","displayName":"aleximitationecommerce","name":"projects/aleximitationecommerce","resources":{"hostingSite":"aleximitationecommerce"},"state":"ACTIVE","labels":{"firebase":"enabled"},"etag":"1_1bf61a4f-2f94-4c6b-8978-cda1f9c42ee6"}
+[info] 
+[info] Your public directory is the folder (relative to your project directory) that
+[info] will contain Hosting assets to be uploaded with firebase deploy. If you
+[info] have a build process for your assets, use your build's output directory.
+[info] 

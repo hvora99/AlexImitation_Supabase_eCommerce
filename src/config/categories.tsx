@@ -6,6 +6,7 @@ export interface Category {
   title: string;
   description: string;
   icon: React.ReactNode;
+  imageUrl?: string;
 }
 
 export const CATEGORIES: Category[] = [
@@ -19,9 +20,18 @@ export const CATEGORIES: Category[] = [
   {
     id: "cat_keychains",
     title: "Keychains",
-    slug: "keychains",
+    slug: "sample-keychain",
     description: "Trendy and custom keychains.",
-    icon: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><circle cx="15.5" cy="8.5" r="5.5"></circle><path d="M11.64 12.36L4 20h4v-4h4v-4l1.36-1.36"></path></svg>
+    icon: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><circle cx="15.5" cy="8.5" r="5.5"></circle><path d="M11.64 12.36L4 20h4v-4h4v-4l1.36-1.36"></path></svg>,
+    imageUrl: "/images/categories/category02.png"
+  },
+  {
+    id: "cat_etinity",
+    title: "Etinity Stationery",
+    slug: "jjj",
+    description: "Lunch boxes, compass boxes and stationery.",
+    icon: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><circle cx="15.5" cy="8.5" r="5.5"></circle><path d="M11.64 12.36L4 20h4v-4h4v-4l1.36-1.36"></path></svg>,
+    imageUrl: "/images/categories/category01.png"
   },
   {
     id: "cat_kitchenware",

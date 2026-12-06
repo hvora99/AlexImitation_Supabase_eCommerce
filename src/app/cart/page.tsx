@@ -6,6 +6,8 @@ export const metadata: Metadata = {
   description: 'Review your cart items.',
 };
 
+export const instant = false;
+
 export default function CartPage() {
   return (
     <div className="container" style={{ padding: '2rem 1rem' }}>

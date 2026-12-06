@@ -423,12 +423,11 @@ export async function getProductsByIds(ids: string[]): Promise<{ data: Product[]
  * Fetches active categories from Supabase.
  */
 export async function getActiveCategories(): Promise<{ data: Category[], error: string | null }> {
-  await connection();
   try {
-    const supabase = await createClient();
+    const supabase = getAdminSupabase();
     const { data, error } = await supabase
       .from('categories')
-      .select('id, slug, title, description, is_active')
+      .select('id, slug, title, description, is_active, image_path')
       .eq('is_active', true)
       .order('title', { ascending: true });
 
@@ -438,6 +437,28 @@ export async function getActiveCategories(): Promise<{ data: Category[], error: 
     }
 
     if (!data) return { data: [], error: null };
+
+    const allImagePaths = Array.from(new Set(data.map((item: Record<string, unknown>) => item.image_path).filter(Boolean))) as string[];
+    const signedUrlsMap: Record<string, string> = {};
+
+    if (allImagePaths.length > 0) {
+      try {
+        const adminSupabase = getAdminSupabase();
+        const { data: signedData, error: signError } = await adminSupabase.storage
+          .from('category-images')
+          .createSignedUrls(allImagePaths, 3600);
+
+        if (!signError && signedData) {
+          signedData.forEach(res => {
+            if (res.signedUrl && res.path) {
+              signedUrlsMap[res.path] = res.signedUrl;
+            }
+          });
+        }
+      } catch (e) {
+        console.error('Error generating signed URLs for categories:', e);
+      }
+    }
 
     // Default icon for newly created database categories
     const DefaultIcon = (
@@ -453,12 +474,16 @@ export async function getActiveCategories(): Promise<{ data: Category[], error: 
       // Find matching local config to preserve the existing native icon if available
       const staticCat = CATEGORIES.find(c => c.slug === String(item.slug));
 
+      const imagePath = item.image_path as string | undefined;
+      const imageUrl = imagePath && signedUrlsMap[imagePath] ? signedUrlsMap[imagePath] : undefined;
+
       return {
         id: String(item.id),
         slug: String(item.slug),
         title: String(item.title),
         description: item.description ? String(item.description) : (staticCat?.description || ''),
-        icon: staticCat ? staticCat.icon : DefaultIcon
+        icon: staticCat ? staticCat.icon : DefaultIcon,
+        imageUrl: imageUrl || staticCat?.imageUrl
       };
     });
 

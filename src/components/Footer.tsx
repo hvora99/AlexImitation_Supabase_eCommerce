@@ -1,8 +1,9 @@
 'use client';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import type { Category } from '@/config/categories';
 
-export default function Footer() {
+export default function Footer({ categories = [] }: { categories?: Category[] }) {
   const pathname = usePathname();
 
   if (pathname?.startsWith('/admin')) {
@@ -28,8 +29,9 @@ export default function Footer() {
           <div className="footer-column">
             <h3>Categories</h3>
             <ul>
-              <li><Link href="/categories/sample-keychain">Keychains</Link></li>
-              <li><Link href="/categories/jjj">Etinity</Link></li>
+              {categories.map(category => (
+                <li key={category.id}><Link href={`/categories/${category.slug}`}>{category.title}</Link></li>
+              ))}
             </ul>
           </div>
           <div className="footer-column">

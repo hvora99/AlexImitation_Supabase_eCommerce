@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
-import Header from "@/components/Header";
-import Footer from "@/components/Footer";
+import { Suspense } from "react";
+import HeaderWrapper from "@/components/HeaderWrapper";
+import FooterWrapper from "@/components/FooterWrapper";
 import { CartProvider } from "@/context/CartContext";
 import "./globals.css";
 
@@ -47,9 +48,13 @@ export default function RootLayout({
       </head>
       <body>
         <CartProvider>
-          <Header />
+          <Suspense fallback={<header className="site-header" style={{ height: '80px', backgroundColor: 'var(--color-surface)' }}></header>}>
+            <HeaderWrapper />
+          </Suspense>
           <main>{children}</main>
-          <Footer />
+          <Suspense fallback={<footer className="site-footer" style={{ height: '300px', backgroundColor: 'var(--color-bg-cream)' }}></footer>}>
+            <FooterWrapper />
+          </Suspense>
         </CartProvider>
       </body>
     </html>

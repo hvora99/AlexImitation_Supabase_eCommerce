@@ -11,6 +11,8 @@ export type Category = {
   description: string | null;
   icon: string | null;
   is_active: boolean;
+  image_path?: string | null;
+  image_url?: string | null;
 };
 
 export default function CategoriesClient({
@@ -24,6 +26,8 @@ export default function CategoriesClient({
   const [editingCategory, setEditingCategory] = useState<Category | null>(null);
   const [formError, setFormError] = useState('');
   const [isPending, startTransition] = useTransition();
+  const [imageFile, setImageFile] = useState<File | null>(null);
+  const [removeImage, setRemoveImage] = useState(false);
 
   if (error) {
     return (
@@ -37,12 +41,16 @@ export default function CategoriesClient({
   const handleEdit = (category: Category) => {
     setEditingCategory(category);
     setFormError('');
+    setImageFile(null);
+    setRemoveImage(false);
     setView('edit');
   };
 
   const handleAdd = () => {
     setEditingCategory(null);
     setFormError('');
+    setImageFile(null);
+    setRemoveImage(false);
     setView('add');
   };
 
@@ -50,12 +58,21 @@ export default function CategoriesClient({
     setView('list');
     setEditingCategory(null);
     setFormError('');
+    setImageFile(null);
+    setRemoveImage(false);
   };
 
   const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setFormError('');
     const formData = new FormData(e.currentTarget);
+
+    if (imageFile) {
+      formData.append('imageFile', imageFile);
+    }
+    if (removeImage) {
+      formData.append('removeImage', 'true');
+    }
 
     startTransition(async () => {
       const result = await saveCategory(formData);
@@ -92,6 +109,7 @@ export default function CategoriesClient({
           <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
             <thead>
               <tr style={{ borderBottom: '1px solid var(--color-border)', backgroundColor: 'var(--color-bg-cream)' }}>
+                <th style={{ padding: '1rem', width: '60px' }}>Image</th>
                 <th style={{ padding: '1rem' }}>Title</th>
                 <th style={{ padding: '1rem' }}>Slug</th>
                 <th style={{ padding: '1rem' }}>Description</th>
@@ -102,18 +120,26 @@ export default function CategoriesClient({
             <tbody>
               {initialCategories.length === 0 ? (
                 <tr>
-                  <td colSpan={5} style={{ padding: '2rem', textAlign: 'center', color: 'var(--color-text-muted)' }}>
+                  <td colSpan={6} style={{ padding: '2rem', textAlign: 'center', color: 'var(--color-text-muted)' }}>
                     No categories found. Add your first category.
                   </td>
                 </tr>
               ) : (
                 initialCategories.map((category) => (
                   <tr key={category.id} style={{ borderBottom: '1px solid var(--color-border)' }}>
+                    <td style={{ padding: '1rem' }}>
+                      <div style={{ width: '40px', height: '40px', borderRadius: '4px', overflow: 'hidden', backgroundColor: 'var(--color-bg-cream)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                        {category.image_url ? (
+                          <img src={category.image_url} alt={category.title} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                        ) : category.icon ? (
+                          <div style={{ width: '20px', height: '20px', color: 'var(--color-primary)' }} dangerouslySetInnerHTML={{ __html: category.icon }} />
+                        ) : (
+                          <span style={{ fontSize: '0.65rem', color: 'var(--color-text-muted)' }}>No img</span>
+                        )}
+                      </div>
+                    </td>
                     <td style={{ padding: '1rem', fontWeight: 500 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                        {category.icon && (
-                          <div style={{ width: '20px', height: '20px', color: 'var(--color-primary)' }} dangerouslySetInnerHTML={{ __html: category.icon }} />
-                        )}
                         {category.title}
                       </div>
                     </td>
@@ -194,6 +220,46 @@ export default function CategoriesClient({
                 defaultValue={editingCategory?.description || ''}
                 style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px', fontFamily: 'inherit' }}
               ></textarea>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              <label style={{ fontWeight: 500 }}>Category Image (optional)</label>
+
+              {!removeImage && editingCategory?.image_url && !imageFile ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', padding: '1rem', border: '1px solid var(--color-border)', borderRadius: '4px' }}>
+                  <img src={editingCategory.image_url} alt="Current" style={{ width: '80px', height: '80px', objectFit: 'cover', borderRadius: '4px' }} />
+                  <div>
+                    <p style={{ margin: '0 0 0.5rem 0', fontSize: '0.875rem' }}>Current image</p>
+                    <button type="button" onClick={() => setRemoveImage(true)} className="btn btn-secondary" style={{ padding: '0.25rem 0.75rem', fontSize: '0.75rem', color: '#B91C1C' }}>Remove Image</button>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  <input
+                    type="file"
+                    accept="image/jpeg, image/png, image/webp"
+                    onChange={(e) => {
+                      if (e.target.files && e.target.files[0]) {
+                        setImageFile(e.target.files[0]);
+                        setRemoveImage(false);
+                      }
+                    }}
+                    style={{ padding: '0.5rem', border: '1px dashed var(--color-border)', borderRadius: '4px' }}
+                  />
+                  <p style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)', margin: 0 }}>
+                    Accepted formats: JPEG, PNG, WebP. Max size: 5MB.
+                  </p>
+                  {imageFile && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginTop: '0.5rem' }}>
+                      <span style={{ fontSize: '0.875rem', color: 'var(--color-primary-dark)' }}>{imageFile.name} selected</span>
+                      <button type="button" onClick={() => setImageFile(null)} className="btn btn-secondary" style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem' }}>Clear</button>
+                    </div>
+                  )}
+                  {removeImage && (
+                    <p style={{ fontSize: '0.875rem', color: '#B91C1C', margin: 0 }}>Image will be removed upon saving.</p>
+                  )}
+                </div>
+              )}
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
