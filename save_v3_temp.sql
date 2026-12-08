@@ -1,0 +1,331 @@
+CREATE OR REPLACE FUNCTION public.save_variable_product_v3(
+    p_product_id UUID, p_name TEXT, p_slug TEXT, p_category_id UUID, p_description TEXT, p_is_active BOOLEAN,
+    p_brand TEXT, p_material TEXT, p_country_of_origin TEXT, p_manufacturer_info TEXT, p_variants JSONB
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+    v_user_id UUID := auth.uid();
+    v_prod_id UUID;
+    v_product_type TEXT;
+    v_original_id UUID;
+    v_variant JSONB;
+    v_var_id UUID;
+    v_seen_ids UUID[] := ARRAY[]::UUID[];
+    v_default_count INTEGER := 0;
+    v_existing_variant RECORD;
+    v_omitted RECORD;
+    v_target INTEGER;
+    v_expected INTEGER;
+    v_diff INTEGER;
+    v_price NUMERIC;
+    v_compare NUMERIC;
+    v_reserved BIGINT;
+    v_is_default BOOLEAN;
+    v_is_active_var BOOLEAN;
+    v_active_keys TEXT[];
+    v_keys TEXT[];
+    v_weight_g NUMERIC;
+    v_length_cm NUMERIC;
+    v_width_cm NUMERIC;
+    v_height_cm NUMERIC;
+    v_is_fragile BOOLEAN;
+    v_moq INTEGER;
+    v_quantity_increment INTEGER;
+    v_unit_of_sale TEXT;
+    v_pieces_per_unit INTEGER;
+    v_price_tiers JSONB;
+    v_tier RECORD;
+BEGIN
+    IF v_user_id IS NULL OR public.is_admin(v_user_id) IS NOT TRUE THEN RAISE EXCEPTION 'Unauthorized: Only administrators can update products.'; END IF;
+    IF p_is_active IS NULL THEN RAISE EXCEPTION 'Product status is required.'; END IF;
+    IF pg_catalog.jsonb_typeof(p_variants) IS DISTINCT FROM 'array' THEN RAISE EXCEPTION 'Variants must be a JSON array.'; END IF;
+    IF pg_catalog.jsonb_array_length(p_variants) NOT BETWEEN 1 AND 100 THEN RAISE EXCEPTION 'Provide between 1 and 100 variants.'; END IF;
+
+    IF p_product_id IS NOT NULL THEN
+        v_prod_id := p_product_id;
+        SELECT product_type INTO v_product_type FROM public.products WHERE id = v_prod_id FOR UPDATE;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Product not found: %', v_prod_id; END IF;
+        PERFORM 1 FROM public.product_variants v WHERE v.product_id = v_prod_id ORDER BY v.id FOR UPDATE;
+        IF v_product_type = 'simple' THEN
+            IF (SELECT count(*) FROM public.product_variants v WHERE v.product_id = v_prod_id) <> 1 THEN RAISE EXCEPTION 'Simple product must have exactly one variant.'; END IF;
+            SELECT id INTO v_original_id FROM public.product_variants WHERE product_id = v_prod_id AND is_default;
+            IF NOT FOUND THEN RAISE EXCEPTION 'Original default variant is missing.'; END IF;
+        END IF;
+    END IF;
+
+    FOR v_variant IN SELECT value FROM pg_catalog.jsonb_array_elements(p_variants) LOOP
+        IF pg_catalog.jsonb_typeof(v_variant) IS DISTINCT FROM 'object' THEN RAISE EXCEPTION 'Each variant must be an object.'; END IF;
+        IF pg_catalog.jsonb_typeof(v_variant->'attributes') IS DISTINCT FROM 'object' OR v_variant->'attributes' = '{}'::jsonb THEN RAISE EXCEPTION 'Variant attributes must be a nonempty object.'; END IF;
+        IF EXISTS (SELECT 1 FROM pg_catalog.jsonb_each(v_variant->'attributes') a WHERE a.key = '' OR a.key ~ '^[[:space:]]|[[:space:]]$' OR pg_catalog.jsonb_typeof(a.value) IS DISTINCT FROM 'string' OR (a.value #>> '{}') = '' OR (a.value #>> '{}') ~ '^[[:space:]]|[[:space:]]$') THEN RAISE EXCEPTION 'Attribute names and values must be trimmed, nonblank strings.'; END IF;
+        BEGIN PERFORM public.canonicalize_attributes(v_variant->'attributes'); EXCEPTION WHEN SQLSTATE '22023' THEN RAISE EXCEPTION 'Invalid attributes: %', SQLERRM; END;
+        IF pg_catalog.jsonb_typeof(v_variant->'is_default') IS DISTINCT FROM 'boolean' OR pg_catalog.jsonb_typeof(v_variant->'is_active') IS DISTINCT FROM 'boolean' THEN RAISE EXCEPTION 'Variant default and active flags must be booleans.'; END IF;
+        IF (v_variant ? 'is_fragile') AND pg_catalog.jsonb_typeof(v_variant->'is_fragile') NOT IN ('boolean', 'null') THEN RAISE EXCEPTION 'Variant is_fragile flag must be boolean.'; END IF;
+
+        IF (v_variant ? 'moq' AND pg_catalog.jsonb_typeof(v_variant->'moq') IS DISTINCT FROM 'number')
+           OR (v_variant ? 'quantity_increment' AND pg_catalog.jsonb_typeof(v_variant->'quantity_increment') IS DISTINCT FROM 'number')
+           OR (v_variant ? 'pieces_per_unit' AND pg_catalog.jsonb_typeof(v_variant->'pieces_per_unit') IS DISTINCT FROM 'number')
+           OR (v_variant ? 'unit_of_sale' AND pg_catalog.jsonb_typeof(v_variant->'unit_of_sale') IS DISTINCT FROM 'string') THEN
+            RAISE EXCEPTION 'Wholesale fields must have valid non-null JSON types.';
+        END IF;
+
+        v_is_default := (v_variant->>'is_default')::BOOLEAN;
+        v_is_active_var := (v_variant->>'is_active')::BOOLEAN;
+        IF v_is_default THEN v_default_count := v_default_count + 1; IF p_is_active AND NOT v_is_active_var THEN RAISE EXCEPTION 'Default variant must be active if product is active.'; END IF; END IF;
+        IF v_is_active_var THEN
+            SELECT array_agg(k ORDER BY k) INTO v_keys FROM pg_catalog.jsonb_object_keys(v_variant->'attributes') AS keys(k);
+            IF v_active_keys IS NULL THEN v_active_keys := v_keys; ELSIF v_active_keys IS DISTINCT FROM v_keys THEN RAISE EXCEPTION 'All active variants must use the same attribute dimensions.'; END IF;
+        END IF;
+
+        v_price := (v_variant->>'price')::NUMERIC;
+        v_compare := (v_variant->>'compare_at_price')::NUMERIC;
+        IF v_price IS NULL OR v_price < 0 OR v_price::text IN ('NaN', 'Infinity', '-Infinity') OR v_price <> pg_catalog.round(v_price, 2) OR (v_compare IS NOT NULL AND (v_compare < 0 OR v_compare::text IN ('NaN', 'Infinity', '-Infinity') OR v_compare <> pg_catalog.round(v_compare, 2))) THEN RAISE EXCEPTION 'Invalid variant price.'; END IF;
+        v_weight_g := (v_variant->>'weight_g')::NUMERIC; v_length_cm := (v_variant->>'length_cm')::NUMERIC; v_width_cm := (v_variant->>'width_cm')::NUMERIC; v_height_cm := (v_variant->>'height_cm')::NUMERIC;
+        IF v_weight_g IS NOT NULL AND (v_weight_g <= 0 OR v_weight_g::text IN ('NaN', 'Infinity', '-Infinity')) THEN RAISE EXCEPTION 'Weight must be greater than 0 and finite.'; END IF;
+        IF v_length_cm IS NOT NULL AND (v_length_cm <= 0 OR v_length_cm::text IN ('NaN', 'Infinity', '-Infinity') OR v_width_cm <= 0 OR v_width_cm::text IN ('NaN', 'Infinity', '-Infinity') OR v_height_cm <= 0 OR v_height_cm::text IN ('NaN', 'Infinity', '-Infinity')) THEN RAISE EXCEPTION 'Dimensions must be greater than 0 and finite.'; END IF;
+        IF (v_length_cm IS NULL AND (v_width_cm IS NOT NULL OR v_height_cm IS NOT NULL)) OR (v_width_cm IS NULL AND (v_length_cm IS NOT NULL OR v_height_cm IS NOT NULL)) OR (v_height_cm IS NULL AND (v_length_cm IS NOT NULL OR v_width_cm IS NOT NULL)) THEN RAISE EXCEPTION 'All three dimensions (length, width, height) must be provided together, or none at all.'; END IF;
+
+        v_var_id := NULLIF(v_variant->>'id', '')::UUID;
+        v_target := (v_variant->>'target_stock')::INTEGER;
+        v_expected := (v_variant->>'expected_stock')::INTEGER;
+        IF v_target < 0 OR v_expected < 0 THEN RAISE EXCEPTION 'Stock cannot be negative.'; END IF;
+
+        IF v_var_id IS NULL THEN
+            IF v_target IS NULL THEN RAISE EXCEPTION 'New variants require an explicit opening stock quantity.'; END IF;
+            v_moq := COALESCE((v_variant->>'moq')::INTEGER, 1);
+            v_quantity_increment := COALESCE((v_variant->>'quantity_increment')::INTEGER, 1);
+            v_unit_of_sale := COALESCE(v_variant->>'unit_of_sale', 'piece');
+            v_pieces_per_unit := COALESCE((v_variant->>'pieces_per_unit')::INTEGER, 1);
+            IF v_moq < 1 OR v_quantity_increment < 1 OR v_pieces_per_unit < 1 THEN RAISE EXCEPTION 'MOQ, increment, and pieces per unit must be at least 1.'; END IF;
+            IF v_moq > 100000 THEN RAISE EXCEPTION 'MOQ cannot exceed checkout limit of 100,000 units.'; END IF;
+            IF v_unit_of_sale NOT IN ('piece', 'pack', 'dozen', 'box', 'set') THEN RAISE EXCEPTION 'Invalid unit of sale.'; END IF;
+            v_price_tiers := v_variant->'price_tiers';
+            PERFORM public.validate_product_variant_tiers(v_price, v_moq, v_quantity_increment, v_price_tiers);
+        ELSE
+            IF p_product_id IS NULL THEN RAISE EXCEPTION 'New products cannot reference existing variants.'; END IF;
+            IF v_var_id = ANY(v_seen_ids) THEN RAISE EXCEPTION 'Duplicate variant ID: %', v_var_id; END IF;
+            v_seen_ids := pg_catalog.array_append(v_seen_ids, v_var_id);
+            SELECT * INTO v_existing_variant FROM public.product_variants WHERE id = v_var_id AND product_id = v_prod_id;
+            IF NOT FOUND THEN RAISE EXCEPTION 'Variant % does not belong to product %.', v_var_id, v_prod_id; END IF;
+            IF (v_target IS NULL) <> (v_expected IS NULL) THEN RAISE EXCEPTION 'Expected and target stock must be supplied together.'; END IF;
+            IF v_expected IS NOT NULL AND v_expected <> v_existing_variant.stock_quantity THEN RAISE EXCEPTION 'Stale stock edit for variant %. Refresh and try again.', v_var_id; END IF;
+            IF v_product_type = 'variable' AND public.canonicalize_attributes(v_existing_variant.attributes) IS DISTINCT FROM public.canonicalize_attributes(v_variant->'attributes') THEN RAISE EXCEPTION 'Existing variant attributes cannot be reassigned. Preserve the variant or create a new combination.'; END IF;
+            SELECT COALESCE(sum(r.quantity), 0) INTO v_reserved FROM public.inventory_reservations r WHERE r.variant_id = v_var_id AND r.status = 'active' AND r.expires_at > NOW();
+            IF v_reserved > 0 AND (NOT p_is_active OR NOT v_is_active_var OR public.canonicalize_attributes(v_existing_variant.attributes) IS DISTINCT FROM public.canonicalize_attributes(v_variant->'attributes')) THEN RAISE EXCEPTION 'Cannot deactivate or reassign a variant with active reservations.'; END IF;
+            IF v_product_type = 'simple' AND v_var_id = v_original_id THEN
+                IF COALESCE(v_target, v_existing_variant.stock_quantity) <> v_existing_variant.stock_quantity THEN RAISE EXCEPTION 'Preserve original stock during conversion. Adjust it separately if needed.'; END IF;
+                IF p_is_active AND v_existing_variant.stock_quantity > 0 AND NOT v_is_active_var THEN RAISE EXCEPTION 'Keep the original stocked variant active during conversion.'; END IF;
+            END IF;
+            IF v_target IS NOT NULL AND v_target <> v_existing_variant.stock_quantity THEN
+                IF pg_catalog.btrim(COALESCE(v_variant->>'stock_reason', '')) = '' THEN RAISE EXCEPTION 'A reason is required for stock adjustments.'; END IF;
+                IF NOT v_existing_variant.is_active AND NOT v_is_active_var THEN RAISE EXCEPTION 'Cannot adjust stock for an inactive variant.'; END IF;
+                IF v_target < v_reserved THEN RAISE EXCEPTION 'Cannot reduce stock below active reservations.'; END IF;
+            END IF;
+
+
+            IF v_variant ? 'weight_g' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'weight_g') = 'null' THEN v_weight_g := NULL;
+                ELSE v_weight_g := (v_variant->>'weight_g')::NUMERIC; END IF;
+            ELSE v_weight_g := v_existing_variant.weight_g; END IF;
+
+            IF v_variant ? 'length_cm' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'length_cm') = 'null' THEN v_length_cm := NULL;
+                ELSE v_length_cm := (v_variant->>'length_cm')::NUMERIC; END IF;
+            ELSE v_length_cm := v_existing_variant.length_cm; END IF;
+
+            IF v_variant ? 'width_cm' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'width_cm') = 'null' THEN v_width_cm := NULL;
+                ELSE v_width_cm := (v_variant->>'width_cm')::NUMERIC; END IF;
+            ELSE v_width_cm := v_existing_variant.width_cm; END IF;
+
+            IF v_variant ? 'height_cm' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'height_cm') = 'null' THEN v_height_cm := NULL;
+                ELSE v_height_cm := (v_variant->>'height_cm')::NUMERIC; END IF;
+            ELSE v_height_cm := v_existing_variant.height_cm; END IF;
+
+            IF v_variant ? 'is_fragile' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'is_fragile') = 'null' THEN v_is_fragile := false;
+                ELSE v_is_fragile := (v_variant->>'is_fragile')::BOOLEAN; END IF;
+            ELSE v_is_fragile := v_existing_variant.is_fragile; END IF;
+
+            IF v_variant ? 'moq' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'moq') = 'null' THEN RAISE EXCEPTION 'MOQ cannot be null.'; END IF;
+                IF pg_catalog.jsonb_typeof(v_variant->'moq') <> 'number' THEN RAISE EXCEPTION 'MOQ must be a number.'; END IF;
+                v_moq := (v_variant->>'moq')::INTEGER;
+            ELSE
+                v_moq := v_existing_variant.moq;
+            END IF;
+            IF v_variant ? 'quantity_increment' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'quantity_increment') = 'null' THEN RAISE EXCEPTION 'Quantity increment cannot be null.'; END IF;
+                IF pg_catalog.jsonb_typeof(v_variant->'quantity_increment') <> 'number' THEN RAISE EXCEPTION 'Quantity increment must be a number.'; END IF;
+                v_quantity_increment := (v_variant->>'quantity_increment')::INTEGER;
+            ELSE
+                v_quantity_increment := v_existing_variant.quantity_increment;
+            END IF;
+            IF v_variant ? 'unit_of_sale' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'unit_of_sale') = 'null' THEN RAISE EXCEPTION 'Unit of sale cannot be null.'; END IF;
+                IF pg_catalog.jsonb_typeof(v_variant->'unit_of_sale') <> 'string' THEN RAISE EXCEPTION 'Unit of sale must be a string.'; END IF;
+                v_unit_of_sale := v_variant->>'unit_of_sale';
+            ELSE
+                v_unit_of_sale := v_existing_variant.unit_of_sale;
+            END IF;
+            IF v_variant ? 'pieces_per_unit' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'pieces_per_unit') = 'null' THEN RAISE EXCEPTION 'Pieces per unit cannot be null.'; END IF;
+                IF pg_catalog.jsonb_typeof(v_variant->'pieces_per_unit') <> 'number' THEN RAISE EXCEPTION 'Pieces per unit must be a number.'; END IF;
+                v_pieces_per_unit := (v_variant->>'pieces_per_unit')::INTEGER;
+            ELSE
+                v_pieces_per_unit := v_existing_variant.pieces_per_unit;
+            END IF;
+
+            IF v_moq < 1 OR v_quantity_increment < 1 OR v_pieces_per_unit < 1 THEN RAISE EXCEPTION 'MOQ, increment, and pieces per unit must be at least 1.'; END IF;
+            IF v_moq > 100000 THEN RAISE EXCEPTION 'MOQ cannot exceed checkout limit of 100,000 units.'; END IF;
+            IF v_unit_of_sale NOT IN ('piece', 'pack', 'dozen', 'box', 'set') THEN RAISE EXCEPTION 'Invalid unit of sale.'; END IF;
+            PERFORM public.check_selling_unit_change_allowed(v_var_id, v_unit_of_sale, v_pieces_per_unit, v_weight_g, v_length_cm, v_width_cm, v_height_cm);
+
+            IF v_variant ? 'price_tiers' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'price_tiers') = 'null' THEN RAISE EXCEPTION 'Price tiers cannot be null.'; END IF;
+                IF pg_catalog.jsonb_typeof(v_variant->'price_tiers') <> 'array' THEN RAISE EXCEPTION 'Price tiers must be an array.'; END IF;
+                v_price_tiers := v_variant->'price_tiers';
+                IF pg_catalog.jsonb_array_length(v_price_tiers) > 0 THEN
+                    PERFORM public.validate_product_variant_tiers(v_price, v_moq, v_quantity_increment, v_price_tiers);
+                END IF;
+            ELSE
+                DECLARE
+                    v_existing_tiers JSONB;
+                BEGIN
+                    SELECT COALESCE(jsonb_agg(jsonb_build_object('min_quantity', min_quantity, 'unit_price', unit_price)), '[]'::jsonb) INTO v_existing_tiers FROM public.product_variant_price_tiers WHERE variant_id = v_var_id;
+                    IF pg_catalog.jsonb_array_length(v_existing_tiers) > 0 THEN PERFORM public.validate_product_variant_tiers(v_price, v_moq, v_quantity_increment, v_existing_tiers); END IF;
+                END;
+            END IF;
+        END IF;
+    END LOOP;
+    IF v_default_count <> 1 THEN RAISE EXCEPTION 'Exactly one default variant is required.'; END IF;
+
+    IF EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements(p_variants) j(value) WHERE (j.value->>'is_active')::BOOLEAN GROUP BY public.canonicalize_attributes(j.value->'attributes') HAVING count(*) > 1) THEN RAISE EXCEPTION 'Duplicate active attribute combinations.'; END IF;
+
+    IF p_product_id IS NOT NULL THEN
+        IF v_product_type = 'simple' AND NOT (v_original_id = ANY(v_seen_ids)) THEN RAISE EXCEPTION 'Map the original variant to a combination before converting to variable.'; END IF;
+        FOR v_omitted IN SELECT id, stock_quantity FROM public.product_variants WHERE product_id = v_prod_id AND NOT (id = ANY(v_seen_ids)) LOOP
+            IF v_omitted.stock_quantity > 0 OR EXISTS (SELECT 1 FROM public.inventory_reservations r WHERE r.variant_id = v_omitted.id AND r.status = 'active' AND r.expires_at > NOW()) THEN RAISE EXCEPTION 'Include stocked or reserved variant % in the editor; it cannot be omitted.', v_omitted.id; END IF;
+        END LOOP;
+    END IF;
+
+    IF p_product_id IS NULL THEN
+        INSERT INTO public.products (name, slug, category_id, description, is_active, sku, product_type, price, stock_quantity, brand, material, country_of_origin, manufacturer_info) VALUES (p_name, p_slug, p_category_id, p_description, p_is_active, public.generate_next_sku(), 'variable', 0, 0, p_brand, p_material, p_country_of_origin, p_manufacturer_info) RETURNING id INTO v_prod_id;
+    ELSE
+        UPDATE public.products SET name = p_name, category_id = p_category_id, description = p_description, is_active = p_is_active, product_type = 'variable', brand = p_brand, material = p_material, country_of_origin = p_country_of_origin, manufacturer_info = p_manufacturer_info, updated_at = NOW() WHERE id = v_prod_id;
+        UPDATE public.product_variants SET is_default = false, is_active = false WHERE product_id = v_prod_id;
+    END IF;
+
+    FOR v_variant IN SELECT value FROM pg_catalog.jsonb_array_elements(p_variants) ORDER BY NULLIF(value->>'id', '')::UUID NULLS LAST LOOP
+        v_var_id := NULLIF(v_variant->>'id', '')::UUID;
+        v_target := (v_variant->>'target_stock')::INTEGER;
+        v_price := (v_variant->>'price')::NUMERIC;
+        v_compare := (v_variant->>'compare_at_price')::NUMERIC;
+        v_is_default := (v_variant->>'is_default')::BOOLEAN;
+        v_is_active_var := (v_variant->>'is_active')::BOOLEAN;
+
+        IF v_var_id IS NULL THEN
+            v_weight_g := (v_variant->>'weight_g')::NUMERIC; v_length_cm := (v_variant->>'length_cm')::NUMERIC; v_width_cm := (v_variant->>'width_cm')::NUMERIC; v_height_cm := (v_variant->>'height_cm')::NUMERIC; v_is_fragile := COALESCE((v_variant->>'is_fragile')::BOOLEAN, false);
+            v_moq := COALESCE((v_variant->>'moq')::INTEGER, 1); v_quantity_increment := COALESCE((v_variant->>'quantity_increment')::INTEGER, 1); v_unit_of_sale := COALESCE(v_variant->>'unit_of_sale', 'piece'); v_pieces_per_unit := COALESCE((v_variant->>'pieces_per_unit')::INTEGER, 1);
+
+            INSERT INTO public.product_variants (product_id, sku, attributes, price, compare_at_price, stock_quantity, is_default, is_active, weight_g, length_cm, width_cm, height_cm, is_fragile, moq, quantity_increment, unit_of_sale, pieces_per_unit) VALUES (v_prod_id, public.generate_next_sku(), v_variant->'attributes', v_price, v_compare, v_target, v_is_default, v_is_active_var, v_weight_g, v_length_cm, v_width_cm, v_height_cm, v_is_fragile, v_moq, v_quantity_increment, v_unit_of_sale, v_pieces_per_unit) RETURNING id INTO v_var_id;
+            INSERT INTO public.inventory_movements (variant_id, movement_type, quantity, quantity_before, quantity_after, notes, created_by) VALUES (v_var_id, 'opening_stock', v_target, 0, v_target, 'Initial stock for new variant', v_user_id);
+
+            v_price_tiers := v_variant->'price_tiers';
+            IF v_price_tiers IS NOT NULL AND pg_catalog.jsonb_array_length(v_price_tiers) > 0 THEN
+                FOR v_tier IN SELECT * FROM pg_catalog.jsonb_to_recordset(v_price_tiers) AS t(min_quantity NUMERIC, unit_price NUMERIC) LOOP
+                    INSERT INTO public.product_variant_price_tiers (variant_id, min_quantity, unit_price) VALUES (v_var_id, v_tier.min_quantity::INTEGER, v_tier.unit_price);
+                END LOOP;
+            END IF;
+        ELSE
+            SELECT * INTO v_existing_variant FROM public.product_variants WHERE id = v_var_id AND product_id = v_prod_id;
+
+            IF v_variant ? 'weight_g' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'weight_g') = 'null' THEN v_weight_g := NULL;
+                ELSE v_weight_g := (v_variant->>'weight_g')::NUMERIC; END IF;
+            ELSE v_weight_g := v_existing_variant.weight_g; END IF;
+
+            IF v_variant ? 'length_cm' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'length_cm') = 'null' THEN v_length_cm := NULL;
+                ELSE v_length_cm := (v_variant->>'length_cm')::NUMERIC; END IF;
+            ELSE v_length_cm := v_existing_variant.length_cm; END IF;
+
+            IF v_variant ? 'width_cm' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'width_cm') = 'null' THEN v_width_cm := NULL;
+                ELSE v_width_cm := (v_variant->>'width_cm')::NUMERIC; END IF;
+            ELSE v_width_cm := v_existing_variant.width_cm; END IF;
+
+            IF v_variant ? 'height_cm' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'height_cm') = 'null' THEN v_height_cm := NULL;
+                ELSE v_height_cm := (v_variant->>'height_cm')::NUMERIC; END IF;
+            ELSE v_height_cm := v_existing_variant.height_cm; END IF;
+
+            IF v_variant ? 'is_fragile' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'is_fragile') = 'null' THEN v_is_fragile := false;
+                ELSE v_is_fragile := (v_variant->>'is_fragile')::BOOLEAN; END IF;
+            ELSE v_is_fragile := v_existing_variant.is_fragile; END IF;
+
+
+            IF v_variant ? 'moq' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'moq') = 'null' THEN RAISE EXCEPTION 'MOQ cannot be null.'; END IF;
+                IF pg_catalog.jsonb_typeof(v_variant->'moq') <> 'number' THEN RAISE EXCEPTION 'MOQ must be a number.'; END IF;
+                v_moq := (v_variant->>'moq')::INTEGER;
+            ELSE
+                v_moq := v_existing_variant.moq;
+            END IF;
+            IF v_variant ? 'quantity_increment' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'quantity_increment') = 'null' THEN RAISE EXCEPTION 'Quantity increment cannot be null.'; END IF;
+                IF pg_catalog.jsonb_typeof(v_variant->'quantity_increment') <> 'number' THEN RAISE EXCEPTION 'Quantity increment must be a number.'; END IF;
+                v_quantity_increment := (v_variant->>'quantity_increment')::INTEGER;
+            ELSE
+                v_quantity_increment := v_existing_variant.quantity_increment;
+            END IF;
+            IF v_variant ? 'unit_of_sale' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'unit_of_sale') = 'null' THEN RAISE EXCEPTION 'Unit of sale cannot be null.'; END IF;
+                IF pg_catalog.jsonb_typeof(v_variant->'unit_of_sale') <> 'string' THEN RAISE EXCEPTION 'Unit of sale must be a string.'; END IF;
+                v_unit_of_sale := v_variant->>'unit_of_sale';
+            ELSE
+                v_unit_of_sale := v_existing_variant.unit_of_sale;
+            END IF;
+            IF v_variant ? 'pieces_per_unit' THEN
+                IF pg_catalog.jsonb_typeof(v_variant->'pieces_per_unit') = 'null' THEN RAISE EXCEPTION 'Pieces per unit cannot be null.'; END IF;
+                IF pg_catalog.jsonb_typeof(v_variant->'pieces_per_unit') <> 'number' THEN RAISE EXCEPTION 'Pieces per unit must be a number.'; END IF;
+                v_pieces_per_unit := (v_variant->>'pieces_per_unit')::INTEGER;
+            ELSE
+                v_pieces_per_unit := v_existing_variant.pieces_per_unit;
+            END IF;
+
+            v_target := COALESCE(v_target, v_existing_variant.stock_quantity);
+            v_diff := v_target - v_existing_variant.stock_quantity;
+            IF v_diff <> 0 THEN
+                INSERT INTO public.inventory_movements (variant_id, movement_type, quantity, quantity_before, quantity_after, reference_type, notes, created_by) VALUES (v_var_id, CASE WHEN v_diff > 0 THEN 'adjustment_in' ELSE 'adjustment_out' END, v_diff, v_existing_variant.stock_quantity, v_target, 'manual_adjustment', v_variant->>'stock_reason', v_user_id);
+            END IF;
+
+            UPDATE public.product_variants SET attributes = v_variant->'attributes', is_default = v_is_default, is_active = v_is_active_var, price = v_price, compare_at_price = v_compare, stock_quantity = v_target, weight_g = v_weight_g, length_cm = v_length_cm, width_cm = v_width_cm, height_cm = v_height_cm, is_fragile = v_is_fragile, moq = v_moq, quantity_increment = v_quantity_increment, unit_of_sale = v_unit_of_sale, pieces_per_unit = v_pieces_per_unit, updated_at = NOW() WHERE id = v_var_id AND product_id = v_prod_id;
+
+            IF v_variant ? 'price_tiers' THEN
+                DELETE FROM public.product_variant_price_tiers WHERE variant_id = v_var_id;
+                v_price_tiers := v_variant->'price_tiers';
+                IF pg_catalog.jsonb_typeof(v_price_tiers) = 'array' AND pg_catalog.jsonb_array_length(v_price_tiers) > 0 THEN
+                    FOR v_tier IN SELECT * FROM pg_catalog.jsonb_to_recordset(v_price_tiers) AS t(min_quantity NUMERIC, unit_price NUMERIC) LOOP
+                        INSERT INTO public.product_variant_price_tiers (variant_id, min_quantity, unit_price) VALUES (v_var_id, v_tier.min_quantity::INTEGER, v_tier.unit_price);
+                    END LOOP;
+                END IF;
+            END IF;
+        END IF;
+    END LOOP;
+
+    IF (SELECT count(*) FROM public.product_variants WHERE product_id = v_prod_id AND is_default) <> 1 THEN RAISE EXCEPTION 'A single default variant must be maintained.'; END IF;
+
+    UPDATE public.products p SET price = v.price, compare_at_price = v.compare_at_price, stock_quantity = v.stock_quantity, updated_at = NOW() FROM public.product_variants v WHERE p.id = v_prod_id AND v.product_id = p.id AND v.is_default;
+    IF EXISTS (SELECT 1 FROM public.products p JOIN public.product_variants v ON v.product_id = p.id AND v.is_default WHERE p.id = v_prod_id AND (p.price IS DISTINCT FROM v.price OR p.compare_at_price IS DISTINCT FROM v.compare_at_price OR p.stock_quantity IS DISTINCT FROM v.stock_quantity)) THEN RAISE EXCEPTION 'Default variant values exceed legacy parent column precision.'; END IF;
+
+    RETURN pg_catalog.jsonb_build_object('success', true, 'product_id', v_prod_id);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.save_variable_product_v3(UUID, TEXT, TEXT, UUID, TEXT, BOOLEAN, TEXT, TEXT, TEXT, TEXT, JSONB) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.save_variable_product_v3(UUID, TEXT, TEXT, UUID, TEXT, BOOLEAN, TEXT, TEXT, TEXT, TEXT, JSONB) TO authenticated;

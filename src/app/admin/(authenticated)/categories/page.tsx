@@ -22,7 +22,8 @@ export default async function AdminCategoriesPage() {
       description,
       icon,
       is_active,
-      image_path
+      image_path,
+      products (id)
     `)
     .order('title', { ascending: true });
 

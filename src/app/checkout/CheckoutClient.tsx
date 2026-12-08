@@ -342,7 +342,17 @@ export default function CheckoutClient({ checkoutEnabled = true }: { checkoutEna
               const variant = variants[item.variantId];
               if (!variant || !variant.productActive || !variant.variantActive) return null;
 
-              const lineTotal = variant.price * item.quantity;
+              
+              let effectiveUnitPrice = variant.price;
+              if (variant.priceTiers && variant.priceTiers.length > 0) {
+                const applicableTier = [...variant.priceTiers]
+                    .sort((a, b) => b.minQuantity - a.minQuantity)
+                    .find(t => t.minQuantity <= item.quantity);
+                if (applicableTier) {
+                    effectiveUnitPrice = applicableTier.unitPrice;
+                }
+              }
+              const lineTotal = effectiveUnitPrice * item.quantity;
               const attributeStrings = Object.entries(variant.attributes).map(([k, v]) => `${k}: ${v}`);
 
               return (
@@ -352,7 +362,14 @@ export default function CheckoutClient({ checkoutEnabled = true }: { checkoutEna
                     {attributeStrings.length > 0 && (
                        <div style={{ color: 'var(--color-text-muted)' }}>{attributeStrings.join(', ')}</div>
                     )}
-                    <div style={{ color: 'var(--color-text-muted)' }}>Qty: {item.quantity}</div>
+                    <div style={{ color: 'var(--color-text-muted)' }}>
+                      Qty: {item.quantity} {variant.unitOfSale}s
+                      {variant.piecesPerUnit > 1 && (
+                        <span style={{ marginLeft: '0.5rem', fontSize: '0.75rem' }}>
+                          ({item.quantity * variant.piecesPerUnit} {item.quantity * variant.piecesPerUnit > 1 ? 'pcs' : 'pc'})
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <div style={{ fontWeight: 500 }}>{formatCurrency(lineTotal)}</div>
                 </div>

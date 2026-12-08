@@ -34,6 +34,11 @@ export interface CartVariantDetails {
   productActive: boolean;
   variantActive: boolean;
   imageUrls: string[];
+  moq: number;
+  quantityIncrement: number;
+  unitOfSale: string;
+  piecesPerUnit: number;
+  priceTiers: { minQuantity: number; unitPrice: number }[];
 }
 
 export async function getCartVariants(variantIds: string[]): Promise<{ data: CartVariantDetails[], error: string | null }> {
@@ -56,6 +61,14 @@ export async function getCartVariants(variantIds: string[]): Promise<{ data: Car
         compare_at_price,
         stock_quantity,
         is_active,
+        moq,
+        quantity_increment,
+        unit_of_sale,
+        pieces_per_unit,
+        product_variant_price_tiers (
+          min_quantity,
+          unit_price
+        ),
         products!inner (
           name,
           slug,
@@ -111,6 +124,7 @@ export async function getCartVariants(variantIds: string[]): Promise<{ data: Car
       );
       const imageUrls = rawImages.map((img) => typeof img.url === 'string' ? signedUrlsMap[img.url] : null).filter(Boolean) as string[];
 
+      const tiers = (v.product_variant_price_tiers as Record<string, unknown>[]) || [];
       return {
         variantId: String(v.id),
         productId: String(v.product_id),
@@ -123,7 +137,15 @@ export async function getCartVariants(variantIds: string[]): Promise<{ data: Car
         stockQuantity: Number(v.stock_quantity),
         productActive: Boolean(product.is_active),
         variantActive: Boolean(v.is_active),
-        imageUrls
+        imageUrls,
+        moq: v.moq != null ? Number(v.moq) : 1,
+        quantityIncrement: v.quantity_increment != null ? Number(v.quantity_increment) : 1,
+        unitOfSale: v.unit_of_sale ? String(v.unit_of_sale) : 'piece',
+        piecesPerUnit: v.pieces_per_unit != null ? Number(v.pieces_per_unit) : 1,
+        priceTiers: tiers.map(t => ({
+          minQuantity: Number(t.min_quantity),
+          unitPrice: Number(t.unit_price)
+        }))
       };
     });
 

@@ -21,17 +21,36 @@ function getAdminSupabase() {
 }
 
 function mapProductVariants(rawVariants: Record<string, unknown>[]): ProductVariant[] {
-  return rawVariants.map(v => ({
-    id: String(v.id),
-    productId: String(v.product_id),
-    sku: String(v.sku),
-    attributes: (v.attributes as Record<string, string>) || {},
-    price: Number(v.price),
-    compareAtPrice: v.compare_at_price !== null && v.compare_at_price !== undefined ? Number(v.compare_at_price) : undefined,
-    stockQuantity: Number(v.stock_quantity) || 0,
-    isDefault: Boolean(v.is_default),
-    isActive: Boolean(v.is_active),
-  }));
+  return rawVariants.map(v => {
+    const tiers = (v.product_variant_price_tiers as Record<string, unknown>[]) || [];
+    return {
+      id: String(v.id),
+      productId: String(v.product_id),
+      sku: String(v.sku),
+      attributes: (v.attributes as Record<string, string>) || {},
+      price: Number(v.price),
+      compareAtPrice: v.compare_at_price !== null && v.compare_at_price !== undefined ? Number(v.compare_at_price) : undefined,
+      mrp: v.mrp !== null && v.mrp !== undefined ? Number(v.mrp) : undefined,
+      hsnCode: v.hsn_code ? String(v.hsn_code) : undefined,
+      gstRate: v.gst_rate !== null && v.gst_rate !== undefined ? Number(v.gst_rate) : undefined,
+      stockQuantity: Number(v.stock_quantity) || 0,
+      isDefault: Boolean(v.is_default),
+      isActive: Boolean(v.is_active),
+      weight_g: v.weight_g != null ? Number(v.weight_g) : undefined,
+      length_cm: v.length_cm != null ? Number(v.length_cm) : undefined,
+      width_cm: v.width_cm != null ? Number(v.width_cm) : undefined,
+      height_cm: v.height_cm != null ? Number(v.height_cm) : undefined,
+      is_fragile: Boolean(v.is_fragile),
+      moq: v.moq != null ? Number(v.moq) : 1,
+      quantity_increment: v.quantity_increment != null ? Number(v.quantity_increment) : 1,
+      unit_of_sale: v.unit_of_sale ? String(v.unit_of_sale) : 'piece',
+      pieces_per_unit: v.pieces_per_unit != null ? Number(v.pieces_per_unit) : 1,
+      price_tiers: tiers.map(t => ({
+        minQuantity: Number(t.min_quantity),
+        unitPrice: Number(t.unit_price)
+      }))
+    };
+  });
 }
 
 /**
@@ -53,6 +72,10 @@ export async function getActiveProducts(categorySlug?: string): Promise<{ data: 
         product_type,
         description,
         is_active,
+        brand,
+        material,
+        country_of_origin,
+        manufacturer_info,
         categories!inner(id, slug),
         product_images (url, display_order),
         product_variants (
@@ -62,9 +85,25 @@ export async function getActiveProducts(categorySlug?: string): Promise<{ data: 
           attributes,
           price,
           compare_at_price,
+            mrp,
+            hsn_code,
+            gst_rate,
           stock_quantity,
           is_default,
-          is_active
+          is_active,
+          weight_g,
+          length_cm,
+          width_cm,
+          height_cm,
+          is_fragile,
+          moq,
+          quantity_increment,
+          unit_of_sale,
+          pieces_per_unit,
+          product_variant_price_tiers (
+            min_quantity,
+            unit_price
+          )
         )
       `)
       .eq('is_active', true)
@@ -160,7 +199,12 @@ export async function getActiveProducts(categorySlug?: string): Promise<{ data: 
 
         // New fields
         defaultVariantId: activeDefaultVariant.id,
-        variants
+        variants,
+
+        brand: item.brand != null ? String(item.brand) : undefined,
+        material: item.material != null ? String(item.material) : undefined,
+        country_of_origin: item.country_of_origin != null ? String(item.country_of_origin) : undefined,
+        manufacturer_info: item.manufacturer_info != null ? String(item.manufacturer_info) : undefined,
       };
     }).filter(Boolean) as Product[];
 
@@ -185,6 +229,10 @@ export async function getActiveProductBySlug(slug: string): Promise<{ data: Prod
         product_type,
         description,
         is_active,
+        brand,
+        material,
+        country_of_origin,
+        manufacturer_info,
         categories!inner(id, slug),
         product_images (url, display_order),
         product_variants (
@@ -194,9 +242,25 @@ export async function getActiveProductBySlug(slug: string): Promise<{ data: Prod
           attributes,
           price,
           compare_at_price,
+            mrp,
+            hsn_code,
+            gst_rate,
           stock_quantity,
           is_default,
-          is_active
+          is_active,
+          weight_g,
+          length_cm,
+          width_cm,
+          height_cm,
+          is_fragile,
+          moq,
+          quantity_increment,
+          unit_of_sale,
+          pieces_per_unit,
+          product_variant_price_tiers (
+            min_quantity,
+            unit_price
+          )
         )
       `)
       .eq('is_active', true)
@@ -312,6 +376,10 @@ export async function getProductsByIds(ids: string[]): Promise<{ data: Product[]
         product_type,
         description,
         is_active,
+        brand,
+        material,
+        country_of_origin,
+        manufacturer_info,
         categories!inner(id, slug),
         product_images (url, display_order),
         product_variants (
@@ -321,9 +389,25 @@ export async function getProductsByIds(ids: string[]): Promise<{ data: Product[]
           attributes,
           price,
           compare_at_price,
+            mrp,
+            hsn_code,
+            gst_rate,
           stock_quantity,
           is_default,
-          is_active
+          is_active,
+          weight_g,
+          length_cm,
+          width_cm,
+          height_cm,
+          is_fragile,
+          moq,
+          quantity_increment,
+          unit_of_sale,
+          pieces_per_unit,
+          product_variant_price_tiers (
+            min_quantity,
+            unit_price
+          )
         )
       `)
       .in('id', ids)
@@ -408,7 +492,12 @@ export async function getProductsByIds(ids: string[]): Promise<{ data: Product[]
 
         // New fields
         defaultVariantId: activeDefaultVariant.id,
-        variants
+        variants,
+
+        brand: item.brand != null ? String(item.brand) : undefined,
+        material: item.material != null ? String(item.material) : undefined,
+        country_of_origin: item.country_of_origin != null ? String(item.country_of_origin) : undefined,
+        manufacturer_info: item.manufacturer_info != null ? String(item.manufacturer_info) : undefined,
       };
     }).filter(Boolean) as Product[];
 
@@ -423,6 +512,7 @@ export async function getProductsByIds(ids: string[]): Promise<{ data: Product[]
  * Fetches active categories from Supabase.
  */
 export async function getActiveCategories(): Promise<{ data: Category[], error: string | null }> {
+  await connection();
   try {
     const supabase = getAdminSupabase();
     const { data, error } = await supabase

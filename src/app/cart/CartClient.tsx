@@ -110,8 +110,20 @@ export default function CartClient() {
 
   const subtotal = cartItems.reduce((total, item) => {
     const variant = variants[item.variantId];
-    if (variant && variant.productActive && variant.variantActive && variant.stockQuantity >= 1) {
-      return total + variant.price * Math.min(item.quantity, variant.stockQuantity);
+    if (variant && variant.productActive && variant.variantActive && variant.stockQuantity >= variant.moq) {
+      const quantity = Math.min(item.quantity, variant.stockQuantity);
+
+      let effectiveUnitPrice = variant.price;
+      if (variant.priceTiers && variant.priceTiers.length > 0) {
+        const applicableTier = [...variant.priceTiers]
+            .sort((a, b) => b.minQuantity - a.minQuantity)
+            .find(t => t.minQuantity <= quantity);
+        if (applicableTier) {
+            effectiveUnitPrice = applicableTier.unitPrice;
+        }
+      }
+
+      return total + effectiveUnitPrice * quantity;
     }
     return total;
   }, 0);
@@ -158,8 +170,25 @@ export default function CartClient() {
                 );
               }
 
-              const isOutOfStock = variant.stockQuantity < 1;
-              const quantity = Math.min(item.quantity, variant.stockQuantity);
+              const isOutOfStock = variant.stockQuantity < variant.moq;
+
+              let effectiveQuantity = item.quantity;
+              if (effectiveQuantity < variant.moq) effectiveQuantity = variant.moq;
+              if (effectiveQuantity > variant.stockQuantity) effectiveQuantity = variant.stockQuantity - ((variant.stockQuantity - variant.moq) % variant.quantityIncrement);
+              else if ((effectiveQuantity - variant.moq) % variant.quantityIncrement !== 0) {
+                  effectiveQuantity = variant.moq + Math.floor((effectiveQuantity - variant.moq) / variant.quantityIncrement) * variant.quantityIncrement;
+              }
+              const quantity = isOutOfStock ? 0 : effectiveQuantity;
+
+              let effectiveUnitPrice = variant.price;
+              if (variant.priceTiers && variant.priceTiers.length > 0) {
+                const applicableTier = [...variant.priceTiers]
+                    .sort((a, b) => b.minQuantity - a.minQuantity)
+                    .find(t => t.minQuantity <= quantity);
+                if (applicableTier) {
+                    effectiveUnitPrice = applicableTier.unitPrice;
+                }
+              }
 
               const attributeStrings = Object.entries(variant.attributes).map(([k, v]) => `${k}: ${v}`);
 
@@ -200,28 +229,51 @@ export default function CartClient() {
                         <div style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)', marginTop: '0.1rem' }}>
                           SKU: {variant.sku}
                         </div>
+                        {variant.unitOfSale !== 'piece' && (
+                            <div style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)', marginTop: '0.1rem' }}>
+                                {variant.piecesPerUnit} {variant.piecesPerUnit > 1 ? 'pcs' : 'pc'} / {variant.unitOfSale}
+                            </div>
+                        )}
                         {isOutOfStock && <div style={{ color: '#B91C1C', fontSize: '0.875rem', marginTop: '0.25rem' }}>Out of stock</div>}
                       </div>
                     </div>
                   </td>
-                  <td style={{ padding: '1rem' }}>{formatCurrency(variant.price)}</td>
                   <td style={{ padding: '1rem' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                      <button
-                        onClick={() => updateQuantity(item.variantId, quantity - 1, variant.stockQuantity)}
-                        disabled={quantity <= 1 || isOutOfStock}
-                        style={{ width: '28px', height: '28px', border: '1px solid var(--color-border)', background: 'white', borderRadius: '4px', cursor: (quantity <= 1 || isOutOfStock) ? 'not-allowed' : 'pointer' }}
+                    {formatCurrency(effectiveUnitPrice)} <span style={{ fontSize: '0.875rem' }}>per {variant.unitOfSale}</span>
+                    {variant.piecesPerUnit > 1 && (
+                      <div style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>
+                        {formatCurrency(effectiveUnitPrice / variant.piecesPerUnit)} / pc
+                      </div>
+                    )}
+                    {effectiveUnitPrice < variant.price && (
+                      <div style={{ fontSize: '0.75rem', color: 'green', marginTop: '0.1rem' }}>Bulk Rate Applied</div>
+                    )}
+                  </td>
+                  <td style={{ padding: '1rem' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                        <button
+                        onClick={() => updateQuantity(item.variantId, quantity - variant.quantityIncrement, variant.stockQuantity)}
+                        disabled={quantity <= variant.moq || isOutOfStock}
+                        style={{ width: '28px', height: '28px', border: '1px solid var(--color-border)', background: 'white', borderRadius: '4px', cursor: (quantity <= variant.moq || isOutOfStock) ? 'not-allowed' : 'pointer' }}
                       >-</button>
-                      <span style={{ width: '32px', textAlign: 'center' }}>{isOutOfStock ? 0 : quantity}</span>
+                      <span style={{ width: '32px', textAlign: 'center' }}>{quantity}</span>
                       <button
-                        onClick={() => updateQuantity(item.variantId, quantity + 1, variant.stockQuantity)}
-                        disabled={quantity >= variant.stockQuantity || isOutOfStock}
-                        style={{ width: '28px', height: '28px', border: '1px solid var(--color-border)', background: 'white', borderRadius: '4px', cursor: (quantity >= variant.stockQuantity || isOutOfStock) ? 'not-allowed' : 'pointer' }}
+                        onClick={() => updateQuantity(item.variantId, quantity + variant.quantityIncrement, variant.stockQuantity)}
+                        disabled={quantity + variant.quantityIncrement > variant.stockQuantity || isOutOfStock}
+                        style={{ width: '28px', height: '28px', border: '1px solid var(--color-border)', background: 'white', borderRadius: '4px', cursor: (quantity + variant.quantityIncrement > variant.stockQuantity || isOutOfStock) ? 'not-allowed' : 'pointer' }}
                       >+</button>
+                        <span style={{ fontSize: '0.875rem' }}>{variant.unitOfSale}s</span>
+                      </div>
+                      {variant.piecesPerUnit > 1 && !isOutOfStock && (
+                        <div style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)', marginTop: '0.25rem' }}>
+                          Total: {quantity * variant.piecesPerUnit} {quantity * variant.piecesPerUnit > 1 ? 'pcs' : 'pc'}
+                        </div>
+                      )}
                     </div>
                   </td>
                   <td style={{ padding: '1rem', fontWeight: 500 }}>
-                    {isOutOfStock ? formatCurrency(0) : formatCurrency(variant.price * quantity)}
+                    {formatCurrency(effectiveUnitPrice * quantity)}
                   </td>
                   <td style={{ padding: '1rem', textAlign: 'right' }}>
                     <button

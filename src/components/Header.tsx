@@ -1,5 +1,5 @@
 "use client";
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import Logo from './Logo';
@@ -10,8 +10,14 @@ import type { Category } from '@/config/categories';
 
 export default function Header({ categories = [] }: { categories?: Category[] }) {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [mounted, setMounted] = useState(false);
   const { cartCount, isHydrated } = useCart();
   const pathname = usePathname();
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setMounted(true);
+  }, []);
 
   if (pathname?.startsWith('/admin')) {
     return null;
@@ -63,7 +69,7 @@ export default function Header({ categories = [] }: { categories?: Category[] })
             <NotificationBell />
             <Link href="/cart" aria-label="Shopping Cart" className="icon-btn" style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
               <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="9" cy="21" r="1"></circle><circle cx="20" cy="21" r="1"></circle><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"></path></svg>
-              {isHydrated && cartCount > 0 && (
+              {mounted && isHydrated && cartCount > 0 && (
                 <span style={{
                   position: 'absolute',
                   top: '-4px',

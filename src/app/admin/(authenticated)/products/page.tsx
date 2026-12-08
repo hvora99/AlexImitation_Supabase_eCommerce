@@ -25,6 +25,10 @@ export default async function AdminProductsPage() {
       description,
       is_active,
       category_id,
+      brand,
+      material,
+      country_of_origin,
+      manufacturer_info,
       categories (
         id,
         title
@@ -38,10 +42,26 @@ export default async function AdminProductsPage() {
         sku,
         price,
         compare_at_price,
+          mrp,
+          hsn_code,
+          gst_rate,
         stock_quantity,
         is_default,
         is_active,
-        attributes
+        attributes,
+        weight_g,
+        length_cm,
+        width_cm,
+        height_cm,
+        is_fragile,
+        moq,
+        quantity_increment,
+        unit_of_sale,
+        pieces_per_unit,
+        product_variant_price_tiers (
+          min_quantity,
+          unit_price
+        )
       )
     `)
     .order('created_at', { ascending: false });
@@ -52,7 +72,13 @@ export default async function AdminProductsPage() {
     .select('id, title')
     .order('title', { ascending: true });
 
-  const products = (productsData || []).map((p: Record<string, unknown>) => {
+  const { data: costsData, error: costsError } = await supabase.from('product_variant_costs').select('variant_id, cost_price');
+    if (costsError) {
+        throw new Error("Failed to retrieve product variant costs. Aborting to prevent data loss.");
+    }
+    const costsMap = new Map((costsData || []).map(c => [c.variant_id, c.cost_price]));
+
+    const products = (productsData || []).map((p: Record<string, unknown>) => {
     const rawVariants = (p.product_variants as Record<string, unknown>[]) || [];
     const defaultVariant = rawVariants.find(v => Boolean(v.is_default)) || rawVariants.sort((a, b) => String(a.id).localeCompare(String(b.id)))[0];
     const rawImages = (p.product_images as Record<string, unknown>[]) || [];
@@ -69,23 +95,53 @@ export default async function AdminProductsPage() {
       category_id: p.category_id ? String(p.category_id) : null,
       categories: Array.isArray(p.categories) ? p.categories[0] : (p.categories || null),
       featuredImage,
+      brand: p.brand ? String(p.brand) : null,
+      material: p.material ? String(p.material) : null,
+      country_of_origin: p.country_of_origin ? String(p.country_of_origin) : null,
+      manufacturer_info: p.manufacturer_info ? String(p.manufacturer_info) : null,
 
       // Default Variant Mapping
       variantId: defaultVariant ? String(defaultVariant.id) : '',
       price: defaultVariant ? Number(defaultVariant.price) : 0,
       compare_at_price: defaultVariant && defaultVariant.compare_at_price !== null && defaultVariant.compare_at_price !== undefined ? Number(defaultVariant.compare_at_price) : null,
       stock_quantity: defaultVariant ? Number(defaultVariant.stock_quantity) : 0,
+        mrp: defaultVariant && defaultVariant.mrp != null ? Number(defaultVariant.mrp) : null,
+        hsn_code: defaultVariant && defaultVariant.hsn_code != null ? String(defaultVariant.hsn_code) : null,
+        gst_rate: defaultVariant && defaultVariant.gst_rate != null ? Number(defaultVariant.gst_rate) : null,
+        cost_price: defaultVariant && costsMap.get(String(defaultVariant.id)) != null ? Number(costsMap.get(String(defaultVariant.id))) : null,
 
-      variants: rawVariants.map(v => ({
-        id: String(v.id),
-        sku: String(v.sku),
-        price: Number(v.price),
-        compare_at_price: v.compare_at_price !== null && v.compare_at_price !== undefined ? Number(v.compare_at_price) : null,
-        stock_quantity: Number(v.stock_quantity),
-        is_default: Boolean(v.is_default),
-        is_active: Boolean(v.is_active),
-        attributes: (v.attributes as Record<string, string>) || {}
-      }))
+      variants: rawVariants.map(v => {
+          const tiers = (v.product_variant_price_tiers as Record<string, unknown>[]) || [];
+          const costPriceRaw = costsMap.get(String(v.id));
+          const costPriceVal = costPriceRaw !== null && costPriceRaw !== undefined ? Number(costPriceRaw) : null;
+          return {
+            id: String(v.id),
+            sku: String(v.sku),
+            price: Number(v.price),
+            compare_at_price: v.compare_at_price !== null && v.compare_at_price !== undefined ? Number(v.compare_at_price) : null,
+            mrp: v.mrp !== null && v.mrp !== undefined ? Number(v.mrp) : null,
+            hsn_code: v.hsn_code ? String(v.hsn_code) : null,
+            gst_rate: v.gst_rate !== null && v.gst_rate !== undefined ? Number(v.gst_rate) : null,
+            cost_price: costPriceVal,
+          stock_quantity: Number(v.stock_quantity),
+          is_default: Boolean(v.is_default),
+          is_active: Boolean(v.is_active),
+          attributes: (v.attributes as Record<string, string>) || {},
+          weight_g: v.weight_g != null ? Number(v.weight_g) : null,
+          length_cm: v.length_cm != null ? Number(v.length_cm) : null,
+          width_cm: v.width_cm != null ? Number(v.width_cm) : null,
+          height_cm: v.height_cm != null ? Number(v.height_cm) : null,
+          is_fragile: Boolean(v.is_fragile),
+          moq: v.moq != null ? Number(v.moq) : 1,
+          quantity_increment: v.quantity_increment != null ? Number(v.quantity_increment) : 1,
+          unit_of_sale: v.unit_of_sale ? String(v.unit_of_sale) : 'piece',
+          pieces_per_unit: v.pieces_per_unit != null ? Number(v.pieces_per_unit) : 1,
+          price_tiers: tiers.map(t => ({
+            minQuantity: Number(t.min_quantity),
+            unitPrice: Number(t.unit_price)
+          }))
+        };
+      })
     };
   }) as Product[];
 

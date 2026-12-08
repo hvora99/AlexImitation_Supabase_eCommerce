@@ -5,6 +5,7 @@ import { requireAdminUser } from '@/lib/admin';
 import { revalidatePath } from 'next/cache';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { getCanonicalAttributes } from '@/utils/attributes';
+import { generateSlug } from '@/utils/slug';
 
 function getAdminSupabase() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -76,6 +77,21 @@ export async function saveProduct(formData: FormData) {
     const productType = formData.get('productType') as string || 'simple';
     const variantsStr = formData.get('variants') as string;
 
+    const brand = (formData.get('brand') as string) || null;
+    const mrpStr = formData.get('mrp') as string;
+    const hsnCodeStr = formData.get('hsnCode') as string;
+    const gstRateStr = formData.get('gstRate') as string;
+    const costPriceStr = formData.get('costPrice') as string;
+    const material = (formData.get('material') as string) || null;
+    const country_of_origin = (formData.get('countryOfOrigin') as string) || null;
+    const manufacturer_info = (formData.get('manufacturerInfo') as string) || null;
+
+    const weight_g_str = formData.get('weight_g') as string;
+    const length_cm_str = formData.get('length_cm') as string;
+    const width_cm_str = formData.get('width_cm') as string;
+    const height_cm_str = formData.get('height_cm') as string;
+    const is_fragile = formData.get('isFragile') === 'on';
+
     const deletedImagesStr = formData.get('deletedImages') as string;
     const deletedImages = deletedImagesStr ? JSON.parse(deletedImagesStr) : [];
     const imageOrdersStr = formData.get('imageOrders') as string;
@@ -103,8 +119,8 @@ export async function saveProduct(formData: FormData) {
       }
     }
 
-    if (!name || !slug) {
-      return { error: 'Name and Slug are required.' };
+    if (!name || (id && !slug)) {
+      return { error: 'Name is required (and Slug for existing products).' };
     }
 
     if (productType === 'simple') {
@@ -117,7 +133,7 @@ export async function saveProduct(formData: FormData) {
       }
     }
 
-    if (slug.length > 200 || name.length > 255) {
+    if (name.length > 255) {
       return { error: 'Text fields exceed maximum allowed length.' };
     }
 
@@ -125,6 +141,27 @@ export async function saveProduct(formData: FormData) {
     const compare_at_price = compareAtPriceStr ? Number(compareAtPriceStr) : null;
     const expectedStock = expectedStockStr ? Number(expectedStockStr) : null;
     const stock_quantity = stockQuantityStr ? Number(stockQuantityStr) : 0;
+
+    let weight_g: number | null = null;
+    let length_cm: number | null = null;
+    let width_cm: number | null = null;
+    let height_cm: number | null = null;
+
+    if (weight_g_str) {
+      weight_g = Number(weight_g_str);
+      if (!Number.isFinite(weight_g) || weight_g <= 0) return { error: 'Weight must be a valid number greater than 0.' };
+    }
+    if (length_cm_str || width_cm_str || height_cm_str) {
+      length_cm = length_cm_str ? Number(length_cm_str) : null;
+      width_cm = width_cm_str ? Number(width_cm_str) : null;
+      height_cm = height_cm_str ? Number(height_cm_str) : null;
+      if (length_cm === null || width_cm === null || height_cm === null) {
+        return { error: 'All three dimensions (length, width, height) must be provided together, or none at all.' };
+      }
+      if (!Number.isFinite(length_cm) || length_cm <= 0 || !Number.isFinite(width_cm) || width_cm <= 0 || !Number.isFinite(height_cm) || height_cm <= 0) {
+        return { error: 'Dimensions must be valid numbers greater than 0.' };
+      }
+    }
 
     if (productType === 'simple') {
       if (!Number.isFinite(price) || price < 0) return { error: 'Price must be a valid non-negative number.' };
@@ -146,8 +183,31 @@ export async function saveProduct(formData: FormData) {
         return { error: 'At least one variant must be defined.' };
       }
 
+      for (const v of parsedVariants) {
+        if (v.weight_g) {
+          const w = Number(v.weight_g);
+          if (!Number.isFinite(w) || w <= 0) return { error: 'Variant weight must be a valid number greater than 0.' };
+        }
+        if (v.length_cm || v.width_cm || v.height_cm) {
+          if (!v.length_cm || !v.width_cm || !v.height_cm) {
+            return { error: 'All three dimensions (length, width, height) must be provided together, or none at all for a variant.' };
+          }
+          const l = Number(v.length_cm);
+          const w = Number(v.width_cm);
+          const h = Number(v.height_cm);
+          if (!Number.isFinite(l) || l <= 0 || !Number.isFinite(w) || w <= 0 || !Number.isFinite(h) || h <= 0) {
+            return { error: 'Variant dimensions must be valid numbers greater than 0.' };
+          }
+        }
+      }
+
       const seen = new Set();
       for (const v of parsedVariants) {
+        if (v.hsnCode && String(v.hsnCode).trim() !== '') {
+          if (!/^(\d{4}|\d{6}|\d{8})$/.test(String(v.hsnCode).trim())) {
+             return { error: 'Variant HSN code must be exactly 4, 6, or 8 digits.' };
+          }
+        }
         if (v.is_active) {
           const key = getCanonicalAttributes(v.attributes);
           if (key === null) {
@@ -165,30 +225,102 @@ export async function saveProduct(formData: FormData) {
         return { error: 'Exactly one variant must be selected as default.' };
       }
 
-      const { data, error: varError } = await supabase.rpc('save_variable_product', {
-        p_product_id: id || null,
-        p_name: name,
-        p_slug: slug,
-        p_category_id: category_id,
-        p_description: description || null,
-        p_is_active: is_active,
-        p_variants: parsedVariants
-      });
+      if (id) {
+        const { data, error: varError } = await supabase.rpc('save_variable_product_v4', {
+          p_product_id: id,
+          p_name: name,
+          p_slug: slug,
+          p_category_id: category_id,
+          p_description: description || null,
+          p_is_active: is_active,
+          p_brand: brand,
+          p_material: material,
+          p_country_of_origin: country_of_origin,
+          p_manufacturer_info: manufacturer_info,
+          p_variants: parsedVariants
+        });
 
-      if (varError) {
-        if (varError.code === '23505') return { error: 'A product with this slug already exists.' };
-        return { error: varError.message };
+        if (varError) {
+          return { error: varError.message };
+        }
+        productId = data.product_id;
+      } else {
+        const baseSlug = generateSlug(name) || 'product';
+        let currentSlug = baseSlug;
+        let suffix = 2;
+        let inserted = false;
+        const MAX_RETRIES = 10;
+
+        while (!inserted && suffix <= MAX_RETRIES + 1) {
+          const { data, error: varError } = await supabase.rpc('save_variable_product_v4', {
+            p_product_id: null,
+            p_name: name,
+            p_slug: currentSlug,
+            p_category_id: category_id,
+            p_description: description || null,
+            p_is_active: is_active,
+            p_brand: brand,
+            p_material: material,
+            p_country_of_origin: country_of_origin,
+            p_manufacturer_info: manufacturer_info,
+            p_variants: parsedVariants
+          });
+
+          if (varError) {
+            const isSlugConflict = varError.code === '23505' && (
+              varError.message?.includes('products_slug_key') ||
+              ((varError as unknown) as { details?: string }).details?.includes('products_slug_key')
+            );
+            if (isSlugConflict) {
+              currentSlug = `${baseSlug}-${suffix}`;
+              suffix++;
+            } else {
+              return { error: varError.message };
+            }
+          } else {
+            productId = data.product_id;
+            inserted = true;
+          }
+        }
+        if (!inserted) return { error: 'Could not generate a unique slug after maximum attempts.' };
       }
-      productId = data.product_id;
     } else {
       if (id) {
         if (!variantId) return { error: 'Variant ID is missing.' };
 
-        const { error: updateError } = await supabase.rpc('update_simple_product_and_variant', {
+        const moqStr = formData.get('moq');
+        const moq = moqStr ? parseInt(moqStr.toString(), 10) : 1;
+        const qtyIncStr = formData.get('quantityIncrement');
+        const quantity_increment = qtyIncStr ? parseInt(qtyIncStr.toString(), 10) : 1;
+        const unit_of_sale = (formData.get('unitOfSale') as string) || 'piece';
+        const ppuStr = formData.get('piecesPerUnit');
+        const pieces_per_unit = ppuStr ? parseInt(ppuStr.toString(), 10) : 1;
+        const priceTiersStr = formData.get('priceTiers') as string;
+        let price_tiers: Record<string, unknown>[] = [];
+        const p_mrp = mrpStr ? Number(mrpStr) : null;
+        const p_hsn_code = hsnCodeStr && hsnCodeStr.trim() !== '' ? hsnCodeStr.trim() : null;
+        if (p_hsn_code && !/^(\d{4}|\d{6}|\d{8})$/.test(p_hsn_code)) {
+            return { error: 'HSN code must be exactly 4, 6, or 8 digits.' };
+        }
+        const p_gst_rate = gstRateStr ? Number(gstRateStr) : null;
+        const p_cost_price = costPriceStr ? Number(costPriceStr) : null;
+
+        if (priceTiersStr) {
+          try {
+             const rawTiers = JSON.parse(priceTiersStr);
+             price_tiers = rawTiers.map((t: Record<string, string>) => ({
+                 min_quantity: parseInt(t.minQuantity, 10),
+                 unit_price: parseFloat(t.unitPrice)
+             }));
+          } catch {
+             return { error: 'Invalid price tiers format.' };
+          }
+        }
+
+        const { error: updateError } = await supabase.rpc('update_simple_product_and_variant_v4', {
           p_product_id: id,
           p_variant_id: variantId,
           p_name: name,
-          p_slug: slug,
           p_category_id: category_id,
           p_description: description || null,
           p_price: price,
@@ -196,34 +328,116 @@ export async function saveProduct(formData: FormData) {
           p_is_active: is_active,
           p_expected_stock: expectedStock,
           p_target_stock: stock_quantity,
-          p_stock_reason: stockReason
+          p_stock_reason: stockReason,
+          p_brand: brand,
+          p_material: material,
+          p_country_of_origin: country_of_origin,
+          p_manufacturer_info: manufacturer_info,
+          p_weight_g: weight_g,
+          p_length_cm: length_cm,
+          p_width_cm: width_cm,
+          p_height_cm: height_cm,
+          p_is_fragile: is_fragile,
+          p_moq: moq,
+          p_quantity_increment: quantity_increment,
+          p_unit_of_sale: unit_of_sale,
+          p_pieces_per_unit: pieces_per_unit,
+          p_price_tiers: price_tiers,
+          p_mrp,
+          p_hsn_code,
+          p_gst_rate,
+          p_cost_price
         });
 
         if (updateError) {
-          if (updateError.code === '23505') return { error: 'A product with this slug already exists.' };
           return { error: updateError.message };
         }
       } else {
-        const { data, error } = await supabase.rpc('create_simple_product_with_variant', {
-          p_name: name,
-          p_slug: slug,
-          p_category_id: category_id,
-          p_description: description || null,
-          p_price: price,
-          p_compare_at_price: compare_at_price,
-          p_stock_quantity: stock_quantity,
-          p_is_active: is_active
-        });
+        const baseSlug = generateSlug(name) || 'product';
+        let currentSlug = baseSlug;
+        let suffix = 2;
+        let inserted = false;
+        const MAX_RETRIES = 10;
 
-        if (error) {
-          if (error.code === '23505') return { error: 'A product with this slug already exists.' };
-          if (error.code === '23502' && error.message?.includes('sku')) {
-            return { error: 'SKU generation is not configured. Please ensure database migration 0004 is applied.' };
-          }
-          return { error: error.message };
+        const moqStr = formData.get('moq');
+        const moq = moqStr ? parseInt(moqStr.toString(), 10) : 1;
+        const qtyIncStr = formData.get('quantityIncrement');
+        const quantity_increment = qtyIncStr ? parseInt(qtyIncStr.toString(), 10) : 1;
+        const unit_of_sale = (formData.get('unitOfSale') as string) || 'piece';
+        const ppuStr = formData.get('piecesPerUnit');
+        const pieces_per_unit = ppuStr ? parseInt(ppuStr.toString(), 10) : 1;
+        const priceTiersStr = formData.get('priceTiers') as string;
+        let price_tiers: Record<string, unknown>[] = [];
+        const p_mrp = mrpStr ? Number(mrpStr) : null;
+        const p_hsn_code = hsnCodeStr && hsnCodeStr.trim() !== '' ? hsnCodeStr.trim() : null;
+        if (p_hsn_code && !/^(\d{4}|\d{6}|\d{8})$/.test(p_hsn_code)) {
+            return { error: 'HSN code must be exactly 4, 6, or 8 digits.' };
         }
-        productId = data.product_id;
-        finalVariantId = data.variant_id;
+        const p_gst_rate = gstRateStr ? Number(gstRateStr) : null;
+        const p_cost_price = costPriceStr ? Number(costPriceStr) : null;
+
+        if (priceTiersStr) {
+          try {
+             const rawTiers = JSON.parse(priceTiersStr);
+             price_tiers = rawTiers.map((t: Record<string, string>) => ({
+                 min_quantity: parseInt(t.minQuantity, 10),
+                 unit_price: parseFloat(t.unitPrice)
+             }));
+          } catch {
+             return { error: 'Invalid price tiers format.' };
+          }
+        }
+
+        while (!inserted && suffix <= MAX_RETRIES + 1) {
+          const { data, error } = await supabase.rpc('create_simple_product_with_variant_v4', {
+            p_name: name,
+            p_slug: currentSlug,
+            p_category_id: category_id,
+            p_description: description || null,
+            p_price: price,
+            p_compare_at_price: compare_at_price,
+            p_stock_quantity: stock_quantity,
+            p_is_active: is_active,
+            p_brand: brand,
+            p_material: material,
+            p_country_of_origin: country_of_origin,
+            p_manufacturer_info: manufacturer_info,
+            p_weight_g: weight_g,
+            p_length_cm: length_cm,
+            p_width_cm: width_cm,
+            p_height_cm: height_cm,
+            p_is_fragile: is_fragile,
+            p_moq: moq,
+            p_quantity_increment: quantity_increment,
+            p_unit_of_sale: unit_of_sale,
+            p_pieces_per_unit: pieces_per_unit,
+            p_price_tiers: price_tiers,
+            p_mrp: p_mrp,
+            p_hsn_code: p_hsn_code,
+            p_gst_rate: p_gst_rate,
+            p_cost_price: p_cost_price
+          });
+
+          if (error) {
+            const isSlugConflict = error.code === '23505' && (
+              error.message?.includes('products_slug_key') ||
+              ((error as unknown) as { details?: string }).details?.includes('products_slug_key')
+            );
+            if (isSlugConflict) {
+              currentSlug = `${baseSlug}-${suffix}`;
+              suffix++;
+            } else if (error.code === '23502' && error.message?.includes('sku')) {
+              return { error: 'SKU generation is not configured. Please ensure database migration 0004 is applied.' };
+            } else {
+              return { error: error.message };
+            }
+          } else {
+            productId = data.product_id;
+            finalVariantId = data.variant_id;
+            inserted = true;
+          }
+        }
+        if (!inserted) return { error: 'Could not generate a unique slug after maximum attempts.' };
       }
     }
 

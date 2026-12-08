@@ -14,7 +14,7 @@ interface ProductDetailClientProps {
 export default function ProductDetailClient({ product }: ProductDetailClientProps) {
   const { addToCart, cartItems, isHydrated } = useCart();
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);
-  const [rawQuantity, setRawQuantity] = useState(1);
+  const [rawQuantity, setRawQuantity] = useState<number | null>(null);
   const [cartMessage, setCartMessage] = useState('');
 
   const category = CATEGORIES.find(c => c.id === product.categoryId);
@@ -47,31 +47,55 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
 
   const handleAttributeSelect = (key: string, value: string) => {
     setSelectedAttributes(prev => ({ ...prev, [key]: value }));
+    setRawQuantity(null); // Reset quantity when variant changes
   };
 
   const selectedVariant = isVariable ? activeVariants.find(variant => {
     return Object.keys(attributeOptions).every(key => variant.attributes[key] === selectedAttributes[key]);
   }) : activeVariants[0];
 
+  const currentMoq = selectedVariant?.moq || 1;
+  const currentIncrement = selectedVariant?.quantity_increment || 1;
+  const currentUnit = selectedVariant?.unit_of_sale || 'piece';
+  const currentPpu = selectedVariant?.pieces_per_unit || 1;
+  const currentTiers = selectedVariant?.price_tiers || [];
+
   const currentPrice = selectedVariant ? selectedVariant.price : null;
   const currentComparePrice = selectedVariant ? selectedVariant.compareAtPrice : null;
+    const currentMrp = selectedVariant ? selectedVariant.mrp : null;
+    const currentHsn = selectedVariant ? selectedVariant.hsn_code : null;
+    const currentGst = selectedVariant ? selectedVariant.gst_rate : null;
   const currentStock = selectedVariant ? selectedVariant.stockQuantity : 0;
   const currentSku = selectedVariant ? selectedVariant.sku : null;
 
   const currentQuantityInCart = cartItems.find(item => item.variantId === selectedVariant?.id)?.quantity || 0;
   const maxSelectable = currentStock > 0 ? Math.max(0, currentStock - currentQuantityInCart) : 0;
-  const quantity = Math.min(Math.max(1, rawQuantity), maxSelectable || 1);
+
+  // Enforce increment and boundaries
+  let effectiveQuantity = rawQuantity !== null ? rawQuantity : currentMoq;
+  if (effectiveQuantity < currentMoq) effectiveQuantity = currentMoq;
+  if (effectiveQuantity > maxSelectable) effectiveQuantity = maxSelectable - ((maxSelectable - currentMoq) % currentIncrement);
+  else if ((effectiveQuantity - currentMoq) % currentIncrement !== 0) {
+      effectiveQuantity = currentMoq + Math.floor((effectiveQuantity - currentMoq) / currentIncrement) * currentIncrement;
+  }
+  const quantity = effectiveQuantity;
+
+  let effectiveUnitPrice = currentPrice;
+  if (currentPrice !== null) {
+      const applicableTier = [...currentTiers].sort((a, b) => b.minQuantity - a.minQuantity).find(t => t.minQuantity <= quantity + currentQuantityInCart);
+      if (applicableTier) effectiveUnitPrice = applicableTier.unitPrice;
+  }
 
   const isAddToCartDisabled =
     !isHydrated ||
     !selectedVariant ||
     !selectedVariant.isActive ||
-    currentStock < 1 ||
-    maxSelectable < 1;
+    currentStock < currentMoq ||
+    maxSelectable < currentMoq;
 
   const handleQuantityChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    let val = parseInt(e.target.value, 10);
-    if (isNaN(val) || val < 1) val = 1;
+    const val = parseInt(e.target.value, 10);
+    if (isNaN(val)) return;
     setRawQuantity(val);
   };
 
@@ -166,16 +190,40 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
           <div>
             <h1 style={{ fontSize: '2rem', marginBottom: '0.5rem', color: 'var(--color-primary-dark)' }}>{product.name}</h1>
             <div style={{ fontSize: '1.5rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '1rem' }}>
-              {currentPrice !== null ? formatCurrency(currentPrice) : 'Unavailable'}
-              {currentComparePrice !== null && (
+              {effectiveUnitPrice !== null ? <>{formatCurrency(effectiveUnitPrice)} <span style={{ fontSize: '1rem', fontWeight: 400 }}>per {currentUnit}</span></> : 'Unavailable'}
+              {effectiveUnitPrice !== null && currentPpu > 1 && (
+                <span style={{ fontSize: '0.875rem', fontWeight: 400, color: 'var(--color-text-muted)' }}>
+                  ({formatCurrency(effectiveUnitPrice / currentPpu)} / pc)
+                </span>
+              )}
+              {(currentComparePrice != null && (effectiveUnitPrice === null || effectiveUnitPrice <= currentComparePrice)) && (
                 <span style={{ fontSize: '1rem', textDecoration: 'line-through', color: 'var(--color-text-muted)', fontWeight: 400 }}>
                   {formatCurrency(currentComparePrice)}
                 </span>
               )}
+              {effectiveUnitPrice !== null && currentPrice !== null && effectiveUnitPrice < currentPrice && (
+                 <span style={{ fontSize: '0.875rem', color: 'green', fontWeight: 600 }}>Bulk Savings!</span>
+              )}
+            </div>
+            {currentUnit !== 'piece' && (
+              <div style={{ fontSize: '0.875rem', color: 'var(--color-text-muted)', marginTop: '0.25rem' }}>
+                Sold per {currentUnit} ({currentPpu} pieces)
+              </div>
+            )}
+              {(currentMrp != null || currentHsn != null || currentGst != null) && (
+                <div style={{ fontSize: '0.875rem', color: 'var(--color-text-muted)', marginTop: '0.5rem', display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
+                  {currentMrp != null && <span>MRP: {formatCurrency(currentMrp)}</span>}
+                  {currentHsn != null && <span>HSN: {currentHsn}</span>}
+                  {currentGst != null && <span>Tax: {currentGst}% GST</span>}
+                </div>
+              )}
+            <div style={{ fontSize: '0.875rem', color: 'var(--color-text-muted)', marginTop: '0.25rem' }}>
+              Minimum Order Quantity: {currentMoq} {currentUnit}{currentMoq > 1 ? 's' : ''} (Increments of {currentIncrement})
             </div>
           </div>
 
           <div style={{ padding: '1.5rem', backgroundColor: 'var(--color-bg-cream)', borderRadius: '8px', border: '1px solid var(--color-border)' }}>
+
 
             {/* Dynamic Variants Selectors */}
             {isVariable && Object.keys(attributeOptions).length > 0 && (
@@ -220,12 +268,13 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
 
             <div style={{ display: 'flex', alignItems: 'flex-end', gap: '1rem', marginBottom: '1rem' }}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
-                <label htmlFor="quantity" style={{ fontSize: '0.875rem', fontWeight: 500 }}>Quantity</label>
+                <label htmlFor="quantity" style={{ fontSize: '0.875rem', fontWeight: 500 }}>Quantity ({currentUnit}s)</label>
                 <input
                   type="number"
                   id="quantity"
-                  min="1"
-                  max={maxSelectable || 1}
+                  min={currentMoq}
+                  max={maxSelectable || currentMoq}
+                  step={currentIncrement}
                   value={quantity}
                   onChange={handleQuantityChange}
                   disabled={isAddToCartDisabled}
@@ -244,9 +293,36 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
                 disabled={isAddToCartDisabled}
                 style={{ flex: 1, padding: '0.75rem', fontSize: '1rem' }}
               >
-                {!isHydrated ? 'Loading...' : !selectedVariant ? 'Unavailable' : currentStock < 1 ? 'Out of Stock' : maxSelectable < 1 ? 'Max in Cart' : 'Add to Cart'}
+                {!isHydrated ? 'Loading...' : !selectedVariant ? 'Unavailable' : currentStock < currentMoq ? 'Out of Stock' : maxSelectable < currentMoq ? 'Max in Cart' : 'Add to Cart'}
               </button>
             </div>
+
+            {currentTiers.length > 0 && (
+                <div style={{ marginTop: '1.5rem', paddingTop: '1.5rem', borderTop: '1px solid var(--color-border)' }}>
+                    <h4 style={{ margin: '0 0 1rem 0' }}>Bulk Pricing (per {currentUnit})</h4>
+                    <table style={{ width: '100%', fontSize: '0.875rem', borderCollapse: 'collapse', textAlign: 'left' }}>
+                        <thead>
+                            <tr>
+                                <th style={{ padding: '0.5rem', borderBottom: '1px solid var(--color-border)' }}>Quantity</th>
+                                <th style={{ padding: '0.5rem', borderBottom: '1px solid var(--color-border)' }}>Unit Price</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td style={{ padding: '0.5rem', borderBottom: '1px solid var(--color-border)' }}>{currentMoq}+</td>
+                                <td style={{ padding: '0.5rem', borderBottom: '1px solid var(--color-border)' }}>{formatCurrency(currentPrice || 0)}</td>
+                            </tr>
+                            {[...currentTiers].sort((a, b) => a.minQuantity - b.minQuantity).map((tier, i) => (
+                                <tr key={i}>
+                                    <td style={{ padding: '0.5rem', borderBottom: '1px solid var(--color-border)' }}>{tier.minQuantity}+</td>
+                                    <td style={{ padding: '0.5rem', borderBottom: '1px solid var(--color-border)' }}>{formatCurrency(tier.unitPrice)}</td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            )}
+
 
             {cartMessage && (
               <div style={{
@@ -270,6 +346,29 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
               {product.description || <span style={{ color: 'var(--color-text-muted)', fontStyle: 'italic' }}>No description available.</span>}
             </div>
           </div>
+
+          {(product.brand || product.material || product.country_of_origin || product.manufacturer_info) && (
+            <div>
+              <h3 style={{ fontSize: '1.25rem', marginBottom: '0.5rem', borderBottom: '1px solid var(--color-border)', paddingBottom: '0.5rem' }}>Product Information</h3>
+              <ul style={{ listStyleType: 'none', padding: 0, margin: 0, lineHeight: 1.6, fontSize: '0.9375rem' }}>
+                {product.brand && <li><strong>Brand:</strong> {product.brand}</li>}
+                {product.material && <li><strong>Material:</strong> {product.material}</li>}
+                {product.country_of_origin && <li><strong>Country of Origin:</strong> {product.country_of_origin}</li>}
+                {product.manufacturer_info && <li><strong>Manufacturer / Importer:</strong> {product.manufacturer_info}</li>}
+              </ul>
+            </div>
+          )}
+
+          {(selectedVariant?.weight_g != null || selectedVariant?.length_cm != null || selectedVariant?.is_fragile) && (
+            <div>
+              <h3 style={{ fontSize: '1.25rem', marginBottom: '0.5rem', borderBottom: '1px solid var(--color-border)', paddingBottom: '0.5rem' }}>Shipping Information</h3>
+              <ul style={{ listStyleType: 'none', padding: 0, margin: 0, lineHeight: 1.6, fontSize: '0.9375rem' }}>
+                {selectedVariant.weight_g != null && <li><strong>Weight:</strong> {selectedVariant.weight_g} g</li>}
+                {selectedVariant.length_cm != null && <li><strong>Dimensions:</strong> {selectedVariant.length_cm} x {selectedVariant.width_cm} x {selectedVariant.height_cm} cm</li>}
+                {selectedVariant.is_fragile && <li style={{ color: '#92400E', fontWeight: 600 }}>Fragile Item</li>}
+              </ul>
+            </div>
+          )}
 
           <div style={{ fontSize: '0.875rem', color: 'var(--color-text-muted)', marginTop: 'auto' }}>
             <p>SKU: {currentSku || 'N/A'}</p>

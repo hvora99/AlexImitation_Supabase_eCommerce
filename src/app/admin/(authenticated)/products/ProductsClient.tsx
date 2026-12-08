@@ -4,6 +4,7 @@ import { useState, useTransition, useRef } from 'react';
 import Link from 'next/link';
 import { saveProduct, getProductImages } from './actions';
 import { isEqualAttributes, getCanonicalAttributes } from '@/utils/attributes';
+import { generateSlug } from '@/utils/slug';
 
 export type Category = {
   id: string;
@@ -15,10 +16,24 @@ export type Variant = {
   sku: string;
   price: number;
   compare_at_price: number | null;
+  mrp: number | null;
+  hsn_code: string | null;
+  gst_rate: number | null;
+  cost_price: number | null;
   stock_quantity: number;
   is_default: boolean;
   is_active: boolean;
   attributes: Record<string, string>;
+  weight_g?: number | null;
+  length_cm?: number | null;
+  width_cm?: number | null;
+  height_cm?: number | null;
+  is_fragile: boolean;
+  moq: number;
+  quantity_increment: number;
+  unit_of_sale: string;
+  pieces_per_unit: number;
+  price_tiers: { minQuantity: number; unitPrice: number }[];
 };
 
 export type Product = {
@@ -31,12 +46,20 @@ export type Product = {
   description: string | null;
   price: number;
   compare_at_price: number | null;
+  mrp: number | null;
+  hsn_code: string | null;
+  gst_rate: number | null;
+  cost_price: number | null;
   stock_quantity: number;
   is_active: boolean;
   category_id: string | null;
   categories: Category | null;
   variants: Variant[];
   featuredImage?: string | null;
+  brand?: string | null;
+  material?: string | null;
+  country_of_origin?: string | null;
+  manufacturer_info?: string | null;
 };
 
 type ImageState = {
@@ -58,11 +81,35 @@ type VariantState = {
   attributes: Record<string, string>;
   price: string;
   compareAtPrice: string;
+  mrp: string;
+  hsnCode: string;
+  gstRate: string;
+  costPrice: string;
   stockQuantity: string;
   isActive: boolean;
   isDefault: boolean;
   expectedStock?: number;
   stockReason?: string;
+  weight_g: string;
+  length_cm: string;
+  width_cm: string;
+  height_cm: string;
+  isFragile: boolean;
+  moq: string;
+  quantityIncrement: string;
+  unitOfSale: string;
+  piecesPerUnit: string;
+  priceTiers: { minQuantity: string; unitPrice: string }[];
+  _tempId?: string;
+  showCalc?: boolean;
+  calcPrice?: string;
+};
+
+const isValidPositiveInt = (val: string) => /^[1-9]\d*$/.test(val);
+const isValidNonNegativeInt = (val: string) => /^(0|[1-9]\d*)$/.test(val);
+const isValidPositiveFloat = (val: string) => {
+  const num = Number(val);
+  return Number.isFinite(num) && num > 0;
 };
 
 export default function ProductsClient({
@@ -87,20 +134,63 @@ export default function ProductsClient({
   // Auto-slug
   const [name, setName] = useState('');
   const [slug, setSlug] = useState('');
-  const [isSlugManuallyEdited, setIsSlugManuallyEdited] = useState(false);
 
   // Type
   const [productType, setProductType] = useState<'simple' | 'variable'>('simple');
 
+  // Product Fields
+  const [brand, setBrand] = useState('');
+  const [material, setMaterial] = useState('');
+  const [countryOfOrigin, setCountryOfOrigin] = useState('');
+  const [manufacturerInfo, setManufacturerInfo] = useState('');
+
   // Simple Product Fields
   const [priceInput, setPriceInput] = useState('');
+  const [showCalc, setShowCalc] = useState(false);
+  const [calcPrice, setCalcPrice] = useState('');
   const [compareAtPriceInput, setCompareAtPriceInput] = useState('');
+  const [mrpInput, setMrpInput] = useState('');
+  const [hsnCodeInput, setHsnCodeInput] = useState('');
+  const [gstRateInput, setGstRateInput] = useState('');
+  const [costPriceInput, setCostPriceInput] = useState('');
   const [stockQuantityInput, setStockQuantityInput] = useState('0');
   const [stockReason, setStockReason] = useState('');
 
-  // Variable Product Fields
-  const [attributes, setAttributes] = useState<AttributeDef[]>([]);
+  // Simple Product Shipping Fields
+  const [weightInput, setWeightInput] = useState('');
+  const [lengthInput, setLengthInput] = useState('');
+  const [widthInput, setWidthInput] = useState('');
+  const [heightInput, setHeightInput] = useState('');
+  const [isFragileInput, setIsFragileInput] = useState(false);
+
+  // Wholesale Fields
+  const [moqInput, setMoqInput] = useState('1');
+  const [quantityIncrementInput, setQuantityIncrementInput] = useState('1');
+  const [unitOfSaleInput, setUnitOfSaleInput] = useState('piece');
+  const [piecesPerUnitInput, setPiecesPerUnitInput] = useState('1');
+  const [priceTiersInput, setPriceTiersInput] = useState<{minQuantity: string, unitPrice: string}[]>([]);
+
+  // Variable Fields
+  const [attributes, setAttributes] = useState<{name: string, values: string[]}[]>([]);
   const [variants, setVariants] = useState<VariantState[]>([]);
+  const [expandedVariantIds, setExpandedVariantIds] = useState<Set<string>>(new Set());
+
+  const toggleVariantExpand = (id: string) => {
+    setExpandedVariantIds(prev => {
+      const newSet = new Set(prev);
+      if (newSet.has(id)) newSet.delete(id);
+      else newSet.add(id);
+      return newSet;
+    });
+  };
+
+  const toggleAllVariants = () => {
+    if (expandedVariantIds.size === variants.length) {
+      setExpandedVariantIds(new Set());
+    } else {
+      setExpandedVariantIds(new Set(variants.map(v => v.id || v._tempId!)));
+    }
+  };
 
   // Images
   const [images, setImages] = useState<ImageState[]>([]);
@@ -111,21 +201,10 @@ export default function ProductsClient({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isPending, startTransition] = useTransition();
 
-  const generateSlug = (text: string) => {
-    return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '');
-  };
-
   const handleNameChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const newName = e.target.value;
     setName(newName);
-    if (!isSlugManuallyEdited) {
-      setSlug(generateSlug(newName));
-    }
-  };
-
-  const handleSlugChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    setSlug(e.target.value);
-    setIsSlugManuallyEdited(true);
+    setSlug(generateSlug(newName));
   };
 
   const filteredProducts = initialProducts.filter(p => {
@@ -158,14 +237,36 @@ export default function ProductsClient({
     setEditingProduct(product);
     setName(product.name);
     setSlug(product.slug);
-    setIsSlugManuallyEdited(true);
     setProductType(product.product_type);
+
+    setBrand(product.brand || '');
+    setMaterial(product.material || '');
+    setCountryOfOrigin(product.country_of_origin || '');
+    setManufacturerInfo(product.manufacturer_info || '');
 
     if (product.product_type === 'simple') {
       setPriceInput(product.price.toString());
-      setCompareAtPriceInput(product.compare_at_price ? product.compare_at_price.toString() : '');
+      setCompareAtPriceInput(product.compare_at_price?.toString() ?? '');
+    setMrpInput(product.mrp?.toString() ?? '');
+    setHsnCodeInput(product.hsn_code ?? '');
+    setGstRateInput(product.gst_rate?.toString() ?? '');
+    setCostPriceInput(product.cost_price?.toString() ?? '');
       setStockQuantityInput(product.stock_quantity.toString());
       setStockReason('');
+
+      const defaultVar = product.variants?.find(v => v.is_default);
+      setWeightInput(defaultVar?.weight_g != null ? defaultVar.weight_g.toString() : '');
+      setLengthInput(defaultVar?.length_cm != null ? defaultVar.length_cm.toString() : '');
+      setWidthInput(defaultVar?.width_cm != null ? defaultVar.width_cm.toString() : '');
+      setHeightInput(defaultVar?.height_cm != null ? defaultVar.height_cm.toString() : '');
+      setIsFragileInput(defaultVar?.is_fragile || false);
+
+      setMoqInput(defaultVar?.moq != null ? defaultVar.moq.toString() : '1');
+      setQuantityIncrementInput(defaultVar?.quantity_increment != null ? defaultVar.quantity_increment.toString() : '1');
+      setUnitOfSaleInput(defaultVar?.unit_of_sale || 'piece');
+      setPiecesPerUnitInput(defaultVar?.pieces_per_unit != null ? defaultVar.pieces_per_unit.toString() : '1');
+      setPriceTiersInput(defaultVar?.price_tiers?.map(t => ({ minQuantity: t.minQuantity.toString(), unitPrice: t.unitPrice.toString() })) || []);
+
       setAttributes([]);
       setVariants([]);
     } else {
@@ -185,15 +286,30 @@ export default function ProductsClient({
 
       setVariants(product.variants.map(v => ({
         id: v.id,
+        _tempId: v.id,
         sku: v.sku,
         attributes: v.attributes,
         price: v.price.toString(),
-        compareAtPrice: v.compare_at_price !== null ? v.compare_at_price.toString() : '',
+        compareAtPrice: v.compare_at_price?.toString() ?? '',
+        mrp: v.mrp?.toString() ?? '',
+        hsnCode: v.hsn_code ?? '',
+        gstRate: v.gst_rate?.toString() ?? '',
+        costPrice: v.cost_price?.toString() ?? '',
         stockQuantity: v.stock_quantity.toString(),
         isActive: v.is_active,
         isDefault: v.is_default,
         expectedStock: v.stock_quantity,
-        stockReason: ''
+        stockReason: '',
+        weight_g: v.weight_g != null ? v.weight_g.toString() : '',
+        length_cm: v.length_cm != null ? v.length_cm.toString() : '',
+        width_cm: v.width_cm != null ? v.width_cm.toString() : '',
+        height_cm: v.height_cm != null ? v.height_cm.toString() : '',
+        isFragile: v.is_fragile || false,
+        moq: v.moq != null ? v.moq.toString() : '1',
+        quantityIncrement: v.quantity_increment != null ? v.quantity_increment.toString() : '1',
+        unitOfSale: v.unit_of_sale || 'piece',
+        piecesPerUnit: v.pieces_per_unit != null ? v.pieces_per_unit.toString() : '1',
+        priceTiers: v.price_tiers?.map(t => ({ minQuantity: t.minQuantity.toString(), unitPrice: t.unitPrice.toString() })) || []
       })));
     }
 
@@ -219,12 +335,28 @@ export default function ProductsClient({
     setEditingProduct(null);
     setName('');
     setSlug('');
-    setIsSlugManuallyEdited(false);
     setProductType('simple');
+
+    setBrand('');
+    setMaterial('');
+    setCountryOfOrigin('');
+    setManufacturerInfo('');
+
     setPriceInput('');
     setCompareAtPriceInput('');
+    setMrpInput('');
+    setHsnCodeInput('');
+    setGstRateInput('');
+    setCostPriceInput('');
     setStockQuantityInput('0');
     setStockReason('');
+
+    setWeightInput('');
+    setLengthInput('');
+    setWidthInput('');
+    setHeightInput('');
+    setIsFragileInput(false);
+
     setAttributes([]);
     setVariants([]);
     setFormError('');
@@ -241,12 +373,28 @@ export default function ProductsClient({
     setFormError('');
     setName('');
     setSlug('');
-    setIsSlugManuallyEdited(false);
     setProductType('simple');
+
+    setBrand('');
+    setMaterial('');
+    setCountryOfOrigin('');
+    setManufacturerInfo('');
+
     setPriceInput('');
     setCompareAtPriceInput('');
+    setMrpInput('');
+    setHsnCodeInput('');
+    setGstRateInput('');
+    setCostPriceInput('');
     setStockQuantityInput('0');
     setStockReason('');
+
+    setWeightInput('');
+    setLengthInput('');
+    setWidthInput('');
+    setHeightInput('');
+    setIsFragileInput(false);
+
     setAttributes([]);
     setVariants([]);
   };
@@ -347,15 +495,30 @@ export default function ProductsClient({
       if (!existing) {
         newVars.push({
           id: '',
+          _tempId: Math.random().toString(36).substring(7),
           sku: 'Auto-generated',
           attributes: combo,
           price: priceInput || '0',
           compareAtPrice: compareAtPriceInput || '',
+      mrp: mrpInput || '',
+      hsnCode: hsnCodeInput || '',
+      gstRate: gstRateInput || '',
+      costPrice: costPriceInput || '',
           stockQuantity: '0',
           isActive: true,
           isDefault: false,
           expectedStock: undefined,
-          stockReason: ''
+          stockReason: '',
+          weight_g: weightInput,
+          length_cm: lengthInput,
+          width_cm: widthInput,
+          height_cm: heightInput,
+          isFragile: isFragileInput,
+          moq: moqInput,
+          quantityIncrement: quantityIncrementInput,
+          unitOfSale: unitOfSaleInput,
+          piecesPerUnit: piecesPerUnitInput,
+          priceTiers: [...priceTiersInput]
         });
       }
     });
@@ -376,15 +539,30 @@ export default function ProductsClient({
     const newVars = [...variants];
     newVars.push({
       id: '',
+      _tempId: Math.random().toString(36).substring(7),
       sku: 'Auto-generated',
       attributes: initialAttrs,
       price: priceInput || '0',
       compareAtPrice: compareAtPriceInput || '',
+      mrp: mrpInput || '',
+      hsnCode: hsnCodeInput || '',
+      gstRate: gstRateInput || '',
+      costPrice: costPriceInput || '',
       stockQuantity: '0',
       isActive: true,
       isDefault: newVars.length === 0,
       expectedStock: undefined,
-      stockReason: ''
+      stockReason: '',
+      weight_g: weightInput,
+      length_cm: lengthInput,
+      width_cm: widthInput,
+      height_cm: heightInput,
+      isFragile: isFragileInput,
+      moq: moqInput,
+      quantityIncrement: quantityIncrementInput,
+      unitOfSale: unitOfSaleInput,
+      piecesPerUnit: piecesPerUnitInput,
+      priceTiers: [...priceTiersInput]
     });
     setVariants(newVars);
   };
@@ -410,16 +588,45 @@ export default function ProductsClient({
       v.stockReason = '';
       v.price = priceInput || '0';
       v.compareAtPrice = compareAtPriceInput || '';
+      v.mrp = mrpInput || '';
+      v.hsnCode = hsnCodeInput || '';
+      v.gstRate = gstRateInput || '';
+      v.costPrice = costPriceInput || '';
+      v.weight_g = weightInput;
+      v.length_cm = lengthInput;
+      v.width_cm = widthInput;
+      v.height_cm = heightInput;
+      v.isFragile = isFragileInput;
+      v.moq = moqInput;
+      v.quantityIncrement = quantityIncrementInput;
+      v.unitOfSale = unitOfSaleInput;
+      v.piecesPerUnit = piecesPerUnitInput;
+      v.priceTiers = [...priceTiersInput];
     }
   });
   if (targetIndex >= 0) {
     newVars[targetIndex].id = editingProduct.variantId;
     newVars[targetIndex].sku = editingProduct.sku;
     newVars[targetIndex].price = editingProduct.price.toString();
-    newVars[targetIndex].compareAtPrice = editingProduct.compare_at_price !== null ? editingProduct.compare_at_price.toString() : '';
+    newVars[targetIndex].compareAtPrice = editingProduct.compare_at_price?.toString() ?? '';
+      newVars[targetIndex].mrp = editingProduct.mrp?.toString() ?? '';
+      newVars[targetIndex].hsnCode = editingProduct.hsn_code ?? '';
+      newVars[targetIndex].gstRate = editingProduct.gst_rate?.toString() ?? '';
+      newVars[targetIndex].costPrice = editingProduct.cost_price?.toString() ?? '';
     newVars[targetIndex].stockQuantity = editingProduct.stock_quantity.toString();
     newVars[targetIndex].expectedStock = editingProduct.stock_quantity;
     newVars[targetIndex].stockReason = '';
+    const defaultVar = editingProduct.variants?.find(v => v.id === editingProduct.variantId);
+    newVars[targetIndex].weight_g = defaultVar?.weight_g != null ? defaultVar.weight_g.toString() : '';
+    newVars[targetIndex].length_cm = defaultVar?.length_cm != null ? defaultVar.length_cm.toString() : '';
+    newVars[targetIndex].width_cm = defaultVar?.width_cm != null ? defaultVar.width_cm.toString() : '';
+    newVars[targetIndex].height_cm = defaultVar?.height_cm != null ? defaultVar.height_cm.toString() : '';
+    newVars[targetIndex].isFragile = defaultVar?.is_fragile || false;
+    newVars[targetIndex].moq = defaultVar?.moq != null ? defaultVar.moq.toString() : '1';
+    newVars[targetIndex].quantityIncrement = defaultVar?.quantity_increment != null ? defaultVar.quantity_increment.toString() : '1';
+    newVars[targetIndex].unitOfSale = defaultVar?.unit_of_sale || 'piece';
+    newVars[targetIndex].piecesPerUnit = defaultVar?.pieces_per_unit != null ? defaultVar.pieces_per_unit.toString() : '1';
+    newVars[targetIndex].priceTiers = defaultVar?.price_tiers?.map(t => ({ minQuantity: t.minQuantity.toString(), unitPrice: t.unitPrice.toString() })) || [];
   }
   setVariants(newVars);
   };
@@ -465,11 +672,34 @@ export default function ProductsClient({
     formData.append('imageOrders', JSON.stringify(imageOrders));
     formData.append('productType', productType);
 
+    formData.append('brand', brand);
+    formData.append('material', material);
+    formData.append('countryOfOrigin', countryOfOrigin);
+    formData.append('manufacturerInfo', manufacturerInfo);
+
     if (productType === 'simple') {
+      if (!isValidPositiveFloat(priceInput) || !isValidNonNegativeInt(stockQuantityInput) || !isValidPositiveInt(moqInput) || !isValidPositiveInt(quantityIncrementInput) || !isValidPositiveInt(piecesPerUnitInput)) {
+        setFormError('Please ensure all required numeric fields contain valid numbers.');
+        return;
+      }
       formData.append('price', priceInput);
       formData.append('compareAtPrice', compareAtPriceInput);
+      formData.append('mrp', mrpInput);
+      formData.append('hsnCode', hsnCodeInput);
+      formData.append('gstRate', gstRateInput);
+      formData.append('costPrice', costPriceInput);
       formData.append('stockQuantity', stockQuantityInput);
       if (stockReason) formData.append('stockReason', stockReason);
+      formData.append('weight_g', weightInput);
+      formData.append('length_cm', lengthInput);
+      formData.append('width_cm', widthInput);
+      formData.append('height_cm', heightInput);
+      if (isFragileInput) formData.append('isFragile', 'on');
+      formData.append('moq', moqInput);
+      formData.append('quantityIncrement', quantityIncrementInput);
+      formData.append('unitOfSale', unitOfSaleInput);
+      formData.append('piecesPerUnit', piecesPerUnitInput);
+      formData.append('priceTiers', JSON.stringify(priceTiersInput));
     } else {
       if (editingProduct && editingProduct.product_type === 'simple') {
         const hasMapped = variants.some(v => v.id === editingProduct.variantId);
@@ -478,20 +708,33 @@ export default function ProductsClient({
           return;
         }
       }
+
+      for (const v of variants) {
+        if (!isValidPositiveFloat(v.price) || !isValidNonNegativeInt(v.stockQuantity) || !isValidPositiveInt(v.moq) || !isValidPositiveInt(v.quantityIncrement) || !isValidPositiveInt(v.piecesPerUnit)) {
+          setFormError('Please ensure all required numeric fields contain valid numbers across all variants.');
+          return;
+        }
+      }
       const seen = new Set();
+      const invalidIds = new Set<string>();
       for (const v of variants) {
         if (v.isActive) {
           const key = getCanonicalAttributes(v.attributes);
           if (key === null) {
+            invalidIds.add(v.id || v._tempId!);
             setFormError('Variant attributes cannot be blank or contain duplicate normalized names.');
-            return;
-          }
-          if (seen.has(key)) {
+          } else if (seen.has(key)) {
+            invalidIds.add(v.id || v._tempId!);
             setFormError('Duplicate active variant combinations are not allowed.');
-            return;
+          } else {
+            seen.add(key);
           }
-          seen.add(key);
         }
+      }
+
+      if (invalidIds.size > 0) {
+        setExpandedVariantIds(prev => new Set([...prev, ...invalidIds]));
+        return;
       }
       formData.append('variants', JSON.stringify(variants.map(v => ({
         ...v,
@@ -499,9 +742,26 @@ export default function ProductsClient({
         expected_stock: v.expectedStock,
         stock_reason: v.stockReason,
         compare_at_price: v.compareAtPrice ? parseFloat(v.compareAtPrice) : null,
+          mrp: v.mrp ? parseFloat(v.mrp) : null,
+          hsn_code: v.hsnCode ? v.hsnCode : null,
+          gst_rate: v.gstRate ? parseFloat(v.gstRate) : null,
+          cost_price: v.costPrice ? parseFloat(v.costPrice) : null,
         price: parseFloat(v.price),
         is_default: v.isDefault,
-        is_active: v.isActive
+        is_active: v.isActive,
+        weight_g: v.weight_g ? parseFloat(v.weight_g) : null,
+        length_cm: v.length_cm ? parseFloat(v.length_cm) : null,
+        width_cm: v.width_cm ? parseFloat(v.width_cm) : null,
+        height_cm: v.height_cm ? parseFloat(v.height_cm) : null,
+        is_fragile: v.isFragile,
+        moq: v.moq ? parseInt(v.moq, 10) : 1,
+        quantity_increment: v.quantityIncrement ? parseInt(v.quantityIncrement, 10) : 1,
+        unit_of_sale: v.unitOfSale || 'piece',
+        pieces_per_unit: v.piecesPerUnit ? parseInt(v.piecesPerUnit, 10) : 1,
+        price_tiers: v.priceTiers.map(t => ({
+          min_quantity: parseInt(t.minQuantity, 10),
+          unit_price: parseFloat(t.unitPrice)
+        }))
       }))));
     }
 
@@ -575,6 +835,7 @@ export default function ProductsClient({
                   <th style={{ padding: '1rem' }}>Category</th>
                   <th style={{ padding: '1rem' }}>Price</th>
                   <th style={{ padding: '1rem' }}>Stock</th>
+                  <th style={{ padding: '1rem' }}>Shipping</th>
                   <th style={{ padding: '1rem' }}>Status</th>
                   <th style={{ padding: '1rem' }}>Actions</th>
                 </tr>
@@ -603,6 +864,17 @@ export default function ProductsClient({
                       <td style={{ padding: '1rem' }}>{product.categories?.title || 'Uncategorized'}</td>
                       <td style={{ padding: '1rem' }}>₹{Number(product.price).toFixed(2)}</td>
                       <td style={{ padding: '1rem' }}>{product.product_type === 'simple' ? product.stock_quantity : `${product.variants?.reduce((acc, v) => acc + (v.is_active ? v.stock_quantity : 0), 0) || 0} (Total)`}</td>
+                      <td style={{ padding: '1rem' }}>
+                        {(() => {
+                          const vars = product.variants || [];
+                          const missing = vars.some(v => v.is_active && (v.weight_g == null || v.length_cm == null));
+                          return missing ? (
+                            <span style={{ fontSize: '0.75rem', color: '#B91C1C', backgroundColor: '#FEE2E2', padding: '0.25rem 0.5rem', borderRadius: '4px', fontWeight: 500 }}>Incomplete</span>
+                          ) : (
+                            <span style={{ fontSize: '0.75rem', color: '#065F46', backgroundColor: '#D1FAE5', padding: '0.25rem 0.5rem', borderRadius: '4px', fontWeight: 500 }}>Ready</span>
+                          );
+                        })()}
+                      </td>
                       <td style={{ padding: '1rem' }}>
                         <span style={{
                           padding: '0.25rem 0.5rem', borderRadius: '999px', fontSize: '0.75rem', fontWeight: 600,
@@ -655,11 +927,11 @@ export default function ProductsClient({
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.5rem' }}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                 <label style={{ fontWeight: 500 }}>Product Name *</label>
-                <input type="text" name="name" value={name} onChange={handleNameChange} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
+                <input type="text" name="name" value={name} onChange={handleNameChange} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px', backgroundColor: (editingProduct && editingProduct.stock_quantity > 0) ? '#f3f4f6' : 'white' }} required />
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                 <label style={{ fontWeight: 500 }}>URL Slug *</label>
-                <input type="text" name="slug" value={slug} onChange={handleSlugChange} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
+                <input type="text" name="slug" value={editingProduct ? editingProduct.slug : slug} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px', backgroundColor: 'var(--color-bg-cream)', color: 'var(--color-text-muted)' }} readOnly />
               </div>
             </div>
 
@@ -682,20 +954,128 @@ export default function ProductsClient({
               <textarea name="description" rows={4} defaultValue={editingProduct?.description || ''} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px', fontFamily: 'inherit' }}></textarea>
             </div>
 
+            <div style={{ border: '1px solid var(--color-border)', padding: '1.5rem', borderRadius: '4px', backgroundColor: '#fafafa' }}>
+              <h3 style={{ margin: '0 0 1rem 0' }}>Product Information</h3>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.5rem' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  <label style={{ fontWeight: 500 }}>Brand</label>
+                  <input type="text" name="brand" value={brand} onChange={e => setBrand(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  <label style={{ fontWeight: 500 }}>Material</label>
+                  <input type="text" name="material" value={material} onChange={e => setMaterial(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  <label style={{ fontWeight: 500 }}>Country of Origin</label>
+                  <input type="text" name="countryOfOrigin" value={countryOfOrigin} onChange={e => setCountryOfOrigin(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  <label style={{ fontWeight: 500 }}>Manufacturer / Importer Info</label>
+                  <input type="text" name="manufacturerInfo" value={manufacturerInfo} onChange={e => setManufacturerInfo(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                </div>
+              </div>
+            </div>
+
             {productType === 'simple' ? (
               <>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '1.5rem' }}>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                    <label style={{ fontWeight: 500 }}>Price (₹) *</label>
+                    <label style={{ fontWeight: 500 }}>Price per {unitOfSaleInput} (₹) *</label>
                     <input type="number" step="0.01" value={priceInput} onChange={e => setPriceInput(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
+                    <div style={{ marginTop: '0.25rem', fontSize: '0.75rem', color: 'var(--color-text-muted)', display: 'flex', justifyContent: 'space-between' }}>
+                      <span>Effective: ₹{(!isNaN(parseFloat(priceInput)) && !isNaN(parseInt(piecesPerUnitInput)) && parseInt(piecesPerUnitInput) > 0) ? (parseFloat(priceInput) / parseInt(piecesPerUnitInput)).toFixed(2) : '0.00'} per piece</span>
+                      <button type="button" onClick={() => setShowCalc(!showCalc)} style={{ background: 'none', border: 'none', color: 'var(--color-primary)', cursor: 'pointer', padding: 0 }}>Calculator</button>
+                    </div>
+                    {showCalc && (
+                      <div style={{ marginTop: '0.5rem', display: 'flex', gap: '0.5rem', alignItems: 'center', backgroundColor: '#f9f9f9', padding: '0.5rem', borderRadius: '4px', border: '1px solid #ddd' }}>
+                        <input type="number" step="0.01" value={calcPrice} onChange={e => {
+                          setCalcPrice(e.target.value);
+                          if (e.target.value) {
+                            if (!isNaN(parseFloat(e.target.value)) && !isNaN(parseInt(piecesPerUnitInput))) setPriceInput((parseFloat(e.target.value) * parseInt(piecesPerUnitInput)).toFixed(2));
+                          }
+                        }} placeholder="₹ per piece" style={{ padding: '0.25rem', border: '1px solid #ccc', borderRadius: '2px', width: '100px' }} />
+                        <span style={{ fontSize: '0.75rem', color: '#666' }}>× {piecesPerUnitInput || '0'} pieces = ₹{(!isNaN(parseFloat(calcPrice)) && !isNaN(parseInt(piecesPerUnitInput))) ? (parseFloat(calcPrice) * parseInt(piecesPerUnitInput)).toFixed(2) : '0.00'} per {unitOfSaleInput}</span>
+                      </div>
+                    )}
                   </div>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                    <label style={{ fontWeight: 500 }}>Compare-at Price (₹)</label>
+                    <label style={{ fontWeight: 500 }}>Compare-at per {unitOfSaleInput} (₹)</label>
                     <input type="number" step="0.01" value={compareAtPriceInput} onChange={e => setCompareAtPriceInput(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
                   </div>
+
+                  <div style={{ gridColumn: '1 / -1', marginTop: '1rem', padding: '1rem', border: '1px solid var(--color-border)', borderRadius: '8px', backgroundColor: 'var(--color-surface)' }}>
+                    <h4 style={{ margin: '0 0 1rem 0' }}>Pricing & Tax Information</h4>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem' }}>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                        <label style={{ fontSize: '0.875rem', fontWeight: 500 }}>Cost Price (₹ per {unitOfSaleInput})</label>
+                        <input type="number" step="0.01" value={costPriceInput} onChange={e => setCostPriceInput(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                        <label style={{ fontSize: '0.875rem', fontWeight: 500 }}>MRP (₹ per {unitOfSaleInput})</label>
+                        <input type="number" step="0.01" value={mrpInput} onChange={e => setMrpInput(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                        <label style={{ fontSize: '0.875rem', fontWeight: 500 }}>HSN Code</label>
+                        <input type="text" value={hsnCodeInput} onChange={e => setHsnCodeInput(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                        <label style={{ fontSize: '0.875rem', fontWeight: 500 }}>GST Rate (%)</label>
+                        <input type="number" step="0.01" value={gstRateInput} onChange={e => setGstRateInput(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                      </div>
+                    </div>
+                    {priceInput && gstRateInput && costPriceInput && (
+                      <div style={{ marginTop: '1rem', padding: '1rem', backgroundColor: 'var(--color-bg)', borderRadius: '4px', fontSize: '0.875rem' }}>
+                        <strong>Estimated Profitability:</strong><br/>
+                        {(() => {
+                           const spActual = parseFloat(priceInput);
+                           const gst = parseFloat(gstRateInput);
+                           const cp = parseFloat(costPriceInput);
+                           if (isNaN(spActual) || isNaN(gst) || isNaN(cp)) return 'Invalid data';
+                           const taxable = spActual / (1 + gst / 100);
+                           const profit = taxable - cp;
+                           const margin = (profit / taxable) * 100;
+                           
+                           const tiers = priceTiersInput || [];
+
+                           return (
+                             <div style={{ marginTop: '0.5rem' }}>
+                               <div style={{ marginBottom: '0.5rem' }}>
+                                 <strong>Base Price:</strong> Taxable: ₹{taxable.toFixed(2)} | Profit: ₹{profit.toFixed(2)} | Margin: {margin.toFixed(2)}%
+                                 {profit < 0 && <span style={{ color: 'red', marginLeft: '1rem' }}>?? Selling below cost</span>}
+                               </div>
+                               {tiers.length > 0 && (
+                                 <div style={{ borderTop: '1px solid var(--color-border)', paddingTop: '0.5rem' }}>
+                                   <strong>Bulk Tiers:</strong>
+                                   <ul style={{ margin: '0.25rem 0 0 1.5rem', padding: 0, listStyleType: 'disc' }}>
+                                     {tiers.map((t, idx) => {
+                                        const tPrice = parseFloat(t.unitPrice);
+                                        if (isNaN(tPrice)) return null;
+                                        const tTaxable = tPrice / (1 + gst / 100);
+                                        const tProfit = tTaxable - cp;
+                                        const tMargin = (tProfit / tTaxable) * 100;
+                                        return (
+                                          <li key={idx}>
+                                            Qty {t.minQuantity}+: Taxable: ₹{tTaxable.toFixed(2)} | Profit: ₹{tProfit.toFixed(2)} | Margin: {tMargin.toFixed(2)}%
+                                            {tProfit < 0 && <span style={{ color: 'red', marginLeft: '0.5rem' }}>?? Selling below cost</span>}
+                                          </li>
+                                        );
+                                     })}
+                                   </ul>
+                                 </div>
+                               )}
+                             </div>
+                           );
+                        })()}
+                      </div>
+                    )}
+                  </div>
+
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                    <label style={{ fontWeight: 500 }}>Stock Quantity *</label>
+                    <label style={{ fontWeight: 500 }}>Stock ({unitOfSaleInput}s) *</label>
                     <input type="number" value={stockQuantityInput} onChange={(e) => setStockQuantityInput(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
+                    <div style={{ marginTop: '0.25rem', fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>
+                      Total pieces: {(!isNaN(parseInt(stockQuantityInput)) && !isNaN(parseInt(piecesPerUnitInput))) ? parseInt(stockQuantityInput) * parseInt(piecesPerUnitInput) : 0}
+                    </div>
                   </div>
                 </div>
                 {editingProduct && editingProduct.stock_quantity.toString() !== stockQuantityInput && (
@@ -704,6 +1084,121 @@ export default function ProductsClient({
                     <input type="text" value={stockReason} onChange={(e) => setStockReason(e.target.value)} placeholder="e.g., Inventory recount..." style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
                   </div>
                 )}
+
+                <div style={{ border: '1px solid var(--color-border)', padding: '1.5rem', borderRadius: '4px', backgroundColor: '#fafafa', marginTop: '1rem' }}>
+                  <h3 style={{ margin: '0 0 1rem 0' }}>Shipping Information</h3>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: '1rem' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <label style={{ fontWeight: 500 }}>Weight (g)</label>
+                      <input type="number" step="0.1" value={weightInput} onChange={e => setWeightInput(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <label style={{ fontWeight: 500 }}>Length (cm)</label>
+                      <input type="number" step="0.1" value={lengthInput} onChange={e => setLengthInput(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <label style={{ fontWeight: 500 }}>Width (cm)</label>
+                      <input type="number" step="0.1" value={widthInput} onChange={e => setWidthInput(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <label style={{ fontWeight: 500 }}>Height (cm)</label>
+                      <input type="number" step="0.1" value={heightInput} onChange={e => setHeightInput(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                    </div>
+                  </div>
+                  <div style={{ marginTop: '1rem' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                      <input type="checkbox" checked={isFragileInput} onChange={e => setIsFragileInput(e.target.checked)} />
+                      <span style={{ fontWeight: 500 }}>Fragile Product</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div style={{ border: '1px solid var(--color-border)', padding: '1.5rem', borderRadius: '4px', backgroundColor: '#fafafa', marginTop: '1rem' }}>
+                  <h3 style={{ margin: '0 0 1rem 0' }}>Wholesale Purchase Rules</h3>
+                  {editingProduct && editingProduct.stock_quantity > 0 && (
+                    <p style={{ fontSize: '0.875rem', color: '#B91C1C', marginBottom: '1rem' }}>
+                      Packaging settings (Unit of Sale and Pieces per Unit) are locked for variants with existing stock or inventory history to prevent accounting errors. Create a new product or variant instead.
+                    </p>
+                  )}
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: '1rem' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <label style={{ fontWeight: 500 }}>Unit of Sale</label>
+                      <select value={unitOfSaleInput} disabled={!!(editingProduct && editingProduct.stock_quantity > 0)} onChange={e => {
+                        const val = e.target.value;
+                        setUnitOfSaleInput(val);
+                        if (val === 'piece') setPiecesPerUnitInput('1');
+                        if (val === 'dozen') setPiecesPerUnitInput('12');
+                      }} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }}>
+                        <option value="piece">Piece</option>
+                        <option value="pack">Pack</option>
+                        <option value="dozen">Dozen</option>
+                        <option value="box">Box</option>
+                        <option value="set">Set</option>
+                      </select>
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <label style={{ fontWeight: 500 }}>Pieces per Unit</label>
+                      <input type="number" min="1" value={piecesPerUnitInput}
+                      readOnly={unitOfSaleInput === 'piece' || unitOfSaleInput === 'dozen' || !!(editingProduct && editingProduct.stock_quantity > 0)}
+                      onChange={e => setPiecesPerUnitInput(e.target.value)} style={{ padding: '0.75rem', backgroundColor: (unitOfSaleInput === 'piece' || unitOfSaleInput === 'dozen' || (editingProduct && editingProduct.stock_quantity > 0)) ? '#f3f4f6' : 'white', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <label style={{ fontWeight: 500 }}>Min Order Quantity (MOQ)</label>
+                      <input type="number" min="1" value={moqInput} onChange={e => setMoqInput(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <label style={{ fontWeight: 500 }}>Quantity Increment</label>
+                      <input type="number" min="1" value={quantityIncrementInput} onChange={e => setQuantityIncrementInput(e.target.value)} style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
+                    </div>
+                  </div>
+
+                  <div style={{ marginTop: '2rem' }}>
+                    <h4 style={{ margin: '0 0 1rem 0' }}>Bulk Pricing Tiers</h4>
+                    {priceTiersInput.length > 0 && (
+                      <table style={{ width: '100%', marginBottom: '1rem', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.875rem' }}>
+                        <thead>
+                          <tr style={{ borderBottom: '1px solid var(--color-border)' }}>
+                            <th style={{ padding: '0.5rem' }}>Min Quantity ({unitOfSaleInput}s)</th>
+                            <th style={{ padding: '0.5rem' }}>Price per {unitOfSaleInput} (₹)</th>
+                            <th style={{ padding: '0.5rem' }}>Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {priceTiersInput.map((tier, idx) => (
+                            <tr key={idx} style={{ borderBottom: '1px solid var(--color-border)' }}>
+                              <td style={{ padding: '0.5rem' }}>
+                                <input type="number" min={isValidPositiveInt(moqInput) ? parseInt(moqInput, 10) : undefined} step={isValidPositiveInt(quantityIncrementInput) ? parseInt(quantityIncrementInput, 10) : undefined} value={tier.minQuantity} onChange={e => {
+                                  const newTiers = [...priceTiersInput];
+                                  newTiers[idx].minQuantity = e.target.value;
+                                  setPriceTiersInput(newTiers);
+                                }} style={{ width: '100%', padding: '0.25rem' }} required />
+                              </td>
+                              <td style={{ padding: '0.5rem' }}>
+                                <input type="number" step="0.01" max={!isNaN(parseFloat(priceInput)) ? parseFloat(priceInput) - 0.01 : undefined} value={tier.unitPrice} onChange={e => {
+                                  const newTiers = [...priceTiersInput];
+                                  newTiers[idx].unitPrice = e.target.value;
+                                  setPriceTiersInput(newTiers);
+                                }} style={{ width: '100%', padding: '0.25rem' }} required />
+                              </td>
+                              <td style={{ padding: '0.5rem' }}>
+                                <button type="button" onClick={() => {
+                                  const newTiers = [...priceTiersInput];
+                                  newTiers.splice(idx, 1);
+                                  setPriceTiersInput(newTiers);
+                                }} style={{ color: '#B91C1C', background: 'none', border: 'none', cursor: 'pointer' }}>Remove</button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                    <button type="button" className="btn btn-secondary"
+                        disabled={!isValidPositiveInt(moqInput) || !isValidPositiveInt(quantityIncrementInput) || !isValidPositiveFloat(priceInput)}
+                        onClick={() => setPriceTiersInput([...priceTiersInput, { minQuantity: (parseInt(moqInput, 10) + parseInt(quantityIncrementInput, 10)).toString(), unitPrice: (parseFloat(priceInput) * 0.9).toFixed(2) }])}>
+                      Add Tier
+                    </button>
+                  </div>
+                </div>
               </>
             ) : (
               <div style={{ border: '1px solid var(--color-border)', padding: '1.5rem', borderRadius: '4px', backgroundColor: '#fafafa' }}>
@@ -745,76 +1240,317 @@ export default function ProductsClient({
                 )}
 
                 {variants.length > 0 && (
-                  <div style={{ marginTop: '2rem', overflowX: 'auto' }}>
-                    <h3 style={{ margin: '0 0 1rem 0' }}>Variants ({variants.length})</h3>
-                    <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.875rem', background: 'white' }}>
-                      <thead>
-                        <tr style={{ borderBottom: '1px solid var(--color-border)' }}>
-                          <th style={{ padding: '0.5rem' }}>Default</th>
-                          <th style={{ padding: '0.5rem' }}>Active</th>
-                          <th style={{ padding: '0.5rem' }}>SKU</th>
-                          <th style={{ padding: '0.5rem' }}>Attributes</th>
-                          <th style={{ padding: '0.5rem' }}>Selling Price</th>
-                          <th style={{ padding: '0.5rem' }}>Compare-at</th>
-                          <th style={{ padding: '0.5rem' }}>Stock</th>
-                          <th style={{ padding: '0.5rem' }}>Stock Reason</th>
-                          <th style={{ padding: '0.5rem' }}>Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {variants.map((variant, idx) => (
-                          <tr key={idx} style={{ borderBottom: '1px solid var(--color-border)' }}>
-                            <td style={{ padding: '0.5rem', textAlign: 'center' }}>
-                              <input type="radio" name="defaultVariant" checked={variant.isDefault} onChange={() => updateVariant(idx, 'isDefault', true)} />
-                            </td>
-                            <td style={{ padding: '0.5rem', textAlign: 'center' }}>
-                              <input type="checkbox" checked={variant.isActive} onChange={e => updateVariant(idx, 'isActive', e.target.checked)} />
-                            </td>
-                            <td style={{ padding: '0.5rem', color: 'var(--color-text-muted)', fontSize: '0.875rem' }}>
-                              {variant.id ? variant.sku : 'Auto-generated'}
-                            </td>
-                            <td style={{ padding: '0.5rem' }}>
-                              {!variant.id ? (
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
-                                  {attributes.filter(a => a.name).map(a => (
-                                    <div key={a.name} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.75rem' }}>
-                                      <span style={{ fontWeight: 500, minWidth: '40px' }}>{a.name}:</span>
-                                      <input
-                                        type="text"
-                                        value={variant.attributes[a.name] || ''}
-                                        onChange={e => updateVariantAttribute(idx, a.name, e.target.value)}
-                                        style={{ padding: '0.1rem 0.25rem', width: '80px', border: '1px solid var(--color-border)', borderRadius: '2px' }}
-                                      />
+                  <div style={{ marginTop: '2rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+                      <h3 style={{ margin: 0 }}>Variants ({variants.length})</h3>
+                      <div style={{ display: 'flex', gap: '0.5rem' }}>
+                        <button type="button" className="btn btn-secondary" onClick={toggleAllVariants}>
+                          {expandedVariantIds.size === variants.length && variants.length > 0 ? 'Collapse All' : 'Expand All'}
+                        </button>
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                      {variants.map((variant, idx) => {
+                        const vId = variant.id || variant._tempId!;
+                        const isExpanded = expandedVariantIds.has(vId);
+
+                        return (
+                        <div key={vId} style={{ border: '1px solid var(--color-border)', borderRadius: '8px', overflow: 'hidden', backgroundColor: 'white' }}>
+                          <div
+                            style={{ padding: '1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', backgroundColor: isExpanded ? '#fafafa' : 'white', borderBottom: isExpanded ? '1px solid var(--color-border)' : 'none' }}
+                            onClick={() => toggleVariantExpand(vId)}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
+                              <div style={{ fontWeight: 600 }}>
+                                {!variant.id ? (
+                                  Object.entries(variant.attributes).map(([k, v]) => `${k}: ${v}`).join(' / ') || 'New Combination'
+                                ) : (
+                                  Object.entries(variant.attributes).map(([k, v]) => `${k}: ${v}`).join(' / ')
+                                )}
+                              </div>
+                              <div style={{ color: 'var(--color-text-muted)', fontSize: '0.875rem' }}>{variant.id ? variant.sku : 'Auto-generated'}</div>
+                              <div style={{ fontWeight: 600, color: 'var(--color-primary)' }}>₹{Number(variant.price || 0).toFixed(2)}</div>
+                              <div style={{ fontSize: '0.875rem', color: parseInt(variant.stockQuantity) > 0 ? 'green' : '#B91C1C' }}>Stock: {variant.stockQuantity}</div>
+                              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                                {variant.isDefault && <span style={{ padding: '0.1rem 0.5rem', backgroundColor: '#e0f2fe', color: '#0369a1', fontSize: '0.75rem', borderRadius: '4px' }}>Default</span>}
+                                {!variant.isActive && <span style={{ padding: '0.1rem 0.5rem', backgroundColor: '#fee2e2', color: '#991b1b', fontSize: '0.75rem', borderRadius: '4px' }}>Inactive</span>}
+                                {(!variant.weight_g && !variant.length_cm && !variant.width_cm && !variant.height_cm) && <span style={{ padding: '0.1rem 0.5rem', backgroundColor: '#fef3c7', color: '#92400e', fontSize: '0.75rem', borderRadius: '4px' }}>Shipping Incomplete</span>}
+                              </div>
+                            </div>
+                            <div>
+                              <span style={{ transform: isExpanded ? 'rotate(180deg)' : 'rotate(0)', display: 'inline-block', transition: 'transform 0.2s' }}>▼</span>
+                            </div>
+                          </div>
+
+                          {isExpanded && (
+                            <div style={{ padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '2rem' }}>
+                              {/* 1. Pricing & Inventory */}
+                              <div>
+                                <h4 style={{ margin: '0 0 1rem 0', color: 'var(--color-text)' }}>Pricing & Inventory</h4>
+                                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
+                                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                                      <input type="radio" name="defaultVariant" checked={variant.isDefault} onChange={() => updateVariant(idx, 'isDefault', true)} />
+                                      Default Variant
+                                    </label>
+                                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                                      <input type="checkbox" checked={variant.isActive} onChange={e => updateVariant(idx, 'isActive', e.target.checked)} />
+                                      Active
+                                    </label>
+                                  </div>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                    <label style={{ fontWeight: 500, fontSize: '0.875rem' }}>Price per {variant.unitOfSale} (₹) *</label>
+                                    <input type="number" step="0.01" value={variant.price} onChange={e => updateVariant(idx, 'price', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
+                                    <div style={{ marginTop: '0.25rem', fontSize: '0.75rem', color: 'var(--color-text-muted)', display: 'flex', justifyContent: 'space-between' }}>
+                                      <span>Effective: ₹{(!isNaN(parseFloat(variant.price)) && !isNaN(parseInt(variant.piecesPerUnit)) && parseInt(variant.piecesPerUnit) > 0) ? (parseFloat(variant.price) / parseInt(variant.piecesPerUnit)).toFixed(2) : '0.00'} / pc</span>
+                                      <button type="button" onClick={() => updateVariant(idx, 'showCalc', !variant.showCalc)} style={{ background: 'none', border: 'none', color: 'var(--color-primary)', cursor: 'pointer', padding: 0 }}>Calc</button>
                                     </div>
-                                  ))}
+                                    {variant.showCalc && (
+                                      <div style={{ marginTop: '0.5rem', display: 'flex', gap: '0.5rem', alignItems: 'center', backgroundColor: '#f9f9f9', padding: '0.5rem', borderRadius: '4px', border: '1px solid #ddd' }}>
+                                        <input type="number" step="0.01" value={variant.calcPrice || ''} onChange={e => {
+                                          updateVariant(idx, 'calcPrice', e.target.value);
+                                          if (e.target.value) {
+                                            if (!isNaN(parseFloat(e.target.value)) && !isNaN(parseInt(variant.piecesPerUnit))) updateVariant(idx, 'price', (parseFloat(e.target.value) * parseInt(variant.piecesPerUnit)).toFixed(2));
+                                          }
+                                        }} placeholder="₹/pc" style={{ padding: '0.25rem', border: '1px solid #ccc', borderRadius: '2px', width: '60px' }} />
+                                        <span style={{ fontSize: '0.75rem', color: '#666' }}>× {variant.piecesPerUnit || '0'} = ₹{(!isNaN(parseFloat(variant.calcPrice as string)) && !isNaN(parseInt(variant.piecesPerUnit))) ? (parseFloat(variant.calcPrice as string) * parseInt(variant.piecesPerUnit)).toFixed(2) : '0.00'}</span>
+                                      </div>
+                                    )}
+                                  </div>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                    <label style={{ fontWeight: 500, fontSize: '0.875rem' }}>Compare-at per {variant.unitOfSale} (₹)</label>
+                                    <input type="number" step="0.01" value={variant.compareAtPrice} onChange={e => updateVariant(idx, 'compareAtPrice', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                                  </div>
+
+                                  <div style={{ gridColumn: '1 / -1', marginTop: '1rem', padding: '1rem', border: '1px solid var(--color-border)', borderRadius: '4px', backgroundColor: 'var(--color-bg)' }}>
+                                    <h5 style={{ margin: '0 0 1rem 0' }}>Pricing & Tax Information</h5>
+                                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '1rem' }}>
+                                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                        <label style={{ fontSize: '0.75rem', fontWeight: 600 }}>Cost Price (₹ per {variant.unitOfSale})</label>
+                                        <input type="number" step="0.01" value={variant.costPrice} onChange={e => updateVariant(idx, 'costPrice', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                                      </div>
+                                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                        <label style={{ fontSize: '0.75rem', fontWeight: 600 }}>MRP (₹ per {variant.unitOfSale})</label>
+                                        <input type="number" step="0.01" value={variant.mrp} onChange={e => updateVariant(idx, 'mrp', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                                      </div>
+                                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                        <label style={{ fontSize: '0.75rem', fontWeight: 600 }}>HSN Code</label>
+                                        <input type="text" value={variant.hsnCode} onChange={e => updateVariant(idx, 'hsnCode', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                                      </div>
+                                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                        <label style={{ fontSize: '0.75rem', fontWeight: 600 }}>GST Rate (%)</label>
+                                        <input type="number" step="0.01" value={variant.gstRate} onChange={e => updateVariant(idx, 'gstRate', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                                      </div>
+                                    </div>
+                                    {variant.price && variant.gstRate && variant.costPrice && (
+                                      <div style={{ marginTop: '1rem', fontSize: '0.75rem' }}>
+                                        <strong>Estimated Profitability:</strong><br/>
+                                        {(() => {
+                                           const sp = parseFloat(variant.price);
+                                           const gst = parseFloat(variant.gstRate);
+                                           const cp = parseFloat(variant.costPrice);
+                                           if (isNaN(sp) || isNaN(gst) || isNaN(cp)) return 'Invalid data';
+                                           const taxable = sp / (1 + gst / 100);
+                                           const profit = taxable - cp;
+                                           const margin = (profit / taxable) * 100;
+                                           
+                                           const tiers = variant.priceTiers || [];
+
+                                           return (
+                                             <div style={{ marginTop: '0.5rem' }}>
+                                               <div style={{ marginBottom: '0.5rem' }}>
+                                                 <strong>Base Price:</strong> Taxable: ₹{taxable.toFixed(2)} | Profit: ₹{profit.toFixed(2)} | Margin: {margin.toFixed(2)}%
+                                                 {profit < 0 && <span style={{ color: 'red', marginLeft: '1rem' }}>?? Selling below cost</span>}
+                                               </div>
+                                               {tiers.length > 0 && (
+                                                 <div style={{ borderTop: '1px solid var(--color-border)', paddingTop: '0.5rem' }}>
+                                                   <strong>Bulk Tiers:</strong>
+                                                   <ul style={{ margin: '0.25rem 0 0 1.5rem', padding: 0, listStyleType: 'disc' }}>
+                                                     {tiers.map((t, tidx) => {
+                                                        const tPrice = parseFloat(t.unitPrice);
+                                                        if (isNaN(tPrice)) return null;
+                                                        const tTaxable = tPrice / (1 + gst / 100);
+                                                        const tProfit = tTaxable - cp;
+                                                        const tMargin = (tProfit / tTaxable) * 100;
+                                                        return (
+                                                          <li key={tidx}>
+                                                            Qty {t.minQuantity}+: Taxable: ₹{tTaxable.toFixed(2)} | Profit: ₹{tProfit.toFixed(2)} | Margin: {tMargin.toFixed(2)}%
+                                                            {tProfit < 0 && <span style={{ color: 'red', marginLeft: '0.5rem' }}>?? Selling below cost</span>}
+                                                          </li>
+                                                        );
+                                                     })}
+                                                   </ul>
+                                                 </div>
+                                               )}
+                                             </div>
+                                           );
+                                        })()}
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                    <label style={{ fontWeight: 500, fontSize: '0.875rem' }}>Stock ({variant.unitOfSale}s) *</label>
+                                    <input type="number" value={variant.stockQuantity} onChange={e => updateVariant(idx, 'stockQuantity', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
+                                    <div style={{ marginTop: '0.25rem', fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>
+                                      Total: {(!isNaN(parseInt(variant.stockQuantity)) && !isNaN(parseInt(variant.piecesPerUnit))) ? parseInt(variant.stockQuantity) * parseInt(variant.piecesPerUnit) : 0} pcs
+                                    </div>
+                                  </div>
+                                  {variant.id && variant.expectedStock?.toString() !== variant.stockQuantity && (
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                      <label style={{ fontWeight: 500, fontSize: '0.875rem' }}>Stock Reason *</label>
+                                      <input type="text" placeholder="e.g., Inventory recount" value={variant.stockReason || ''} onChange={e => updateVariant(idx, 'stockReason', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
+                                    </div>
+                                  )}
+                                  {!variant.id && (
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                      <label style={{ fontWeight: 500, fontSize: '0.875rem' }}>Attributes</label>
+                                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                                        {attributes.filter(a => a.name).map(a => (
+                                          <div key={a.name} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.75rem' }}>
+                                            <span style={{ fontWeight: 500, minWidth: '60px' }}>{a.name}:</span>
+                                            <input
+                                              type="text"
+                                              value={variant.attributes[a.name] || ''}
+                                              onChange={e => updateVariantAttribute(idx, a.name, e.target.value)}
+                                              style={{ padding: '0.25rem', flex: 1, border: '1px solid var(--color-border)', borderRadius: '2px' }}
+                                            />
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
                                 </div>
-                              ) : (
-                                Object.entries(variant.attributes).map(([k, v]) => `${k}: ${v}`).join(' / ')
-                              )}
-                            </td>
-                            <td style={{ padding: '0.5rem' }}>
-                              <input type="number" step="0.01" value={variant.price} onChange={e => updateVariant(idx, 'price', e.target.value)} style={{ width: '70px', padding: '0.25rem' }} required />
-                            </td>
-                            <td style={{ padding: '0.5rem' }}>
-                              <input type="number" step="0.01" value={variant.compareAtPrice} onChange={e => updateVariant(idx, 'compareAtPrice', e.target.value)} style={{ width: '70px', padding: '0.25rem' }} />
-                            </td>
-                            <td style={{ padding: '0.5rem' }}>
-                              <input type="number" value={variant.stockQuantity} onChange={e => updateVariant(idx, 'stockQuantity', e.target.value)} style={{ width: '60px', padding: '0.25rem' }} required />
-                            </td>
-                            <td style={{ padding: '0.5rem' }}>
-                              {variant.id && variant.expectedStock?.toString() !== variant.stockQuantity ? (
-                                <input type="text" placeholder="Reason..." value={variant.stockReason || ''} onChange={e => updateVariant(idx, 'stockReason', e.target.value)} style={{ width: '100px', padding: '0.25rem' }} required />
-                              ) : <span style={{ color: '#aaa' }}>-</span>}
-                            </td>
-                            <td style={{ padding: '0.5rem' }}>
-                              {!variant.id && (
-                                <button type="button" onClick={() => removeVariant(idx)} style={{ color: '#B91C1C', background: 'none', border: 'none', cursor: 'pointer', fontSize: '0.75rem', padding: '0.25rem 0.5rem' }}>Remove</button>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                              </div>
+
+                              {/* 2. Shipping Information */}
+                              <div>
+                                <h4 style={{ margin: '0 0 1rem 0', color: 'var(--color-text)' }}>Shipping Information</h4>
+                                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '1rem' }}>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                    <label style={{ fontWeight: 500, fontSize: '0.875rem' }}>Weight (g)</label>
+                                    <input type="number" step="0.1" value={variant.weight_g} onChange={e => updateVariant(idx, 'weight_g', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                                  </div>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                    <label style={{ fontWeight: 500, fontSize: '0.875rem' }}>Length (cm)</label>
+                                    <input type="number" step="0.1" value={variant.length_cm} onChange={e => updateVariant(idx, 'length_cm', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                                  </div>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                    <label style={{ fontWeight: 500, fontSize: '0.875rem' }}>Width (cm)</label>
+                                    <input type="number" step="0.1" value={variant.width_cm} onChange={e => updateVariant(idx, 'width_cm', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                                  </div>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                    <label style={{ fontWeight: 500, fontSize: '0.875rem' }}>Height (cm)</label>
+                                    <input type="number" step="0.1" value={variant.height_cm} onChange={e => updateVariant(idx, 'height_cm', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} />
+                                  </div>
+                                  <div style={{ display: 'flex', alignItems: 'center' }}>
+                                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.875rem' }}>
+                                      <input type="checkbox" checked={variant.isFragile} onChange={e => updateVariant(idx, 'isFragile', e.target.checked)} />
+                                      Fragile
+                                    </label>
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* 3. Wholesale Purchase Rules */}
+                              <div>
+                                <h4 style={{ margin: '0 0 1rem 0', color: 'var(--color-text)' }}>Wholesale Purchase Rules</h4>
+                                {variant.expectedStock && variant.expectedStock > 0 ? (
+                                  <p style={{ fontSize: '0.75rem', color: '#B91C1C', marginBottom: '1rem' }}>
+                                    Packaging settings locked for variants with existing stock/history. Create a new combination instead.
+                                  </p>
+                                ) : null}
+                                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '1rem' }}>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                    <label style={{ fontWeight: 500, fontSize: '0.875rem' }}>Unit of Sale</label>
+                                    <select value={variant.unitOfSale}
+                                      disabled={!!(variant.expectedStock && variant.expectedStock > 0)}
+                                      onChange={e => {
+                                        const val = e.target.value;
+                                        updateVariant(idx, 'unitOfSale', val);
+                                        if (val === 'piece') updateVariant(idx, 'piecesPerUnit', '1');
+                                        if (val === 'dozen') updateVariant(idx, 'piecesPerUnit', '12');
+                                      }} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }}>
+                                      <option value="piece">Piece</option>
+                                      <option value="pack">Pack</option>
+                                      <option value="dozen">Dozen</option>
+                                      <option value="box">Box</option>
+                                      <option value="set">Set</option>
+                                    </select>
+                                  </div>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                    <label style={{ fontWeight: 500, fontSize: '0.875rem' }}>Pieces per Unit</label>
+                                    <input type="number" min="1"
+                                    value={variant.piecesPerUnit}
+                                    readOnly={variant.unitOfSale === 'piece' || variant.unitOfSale === 'dozen' || !!(variant.expectedStock && variant.expectedStock > 0)}
+                                    onChange={e => updateVariant(idx, 'piecesPerUnit', e.target.value)} style={{ padding: '0.5rem', backgroundColor: (variant.unitOfSale === 'piece' || variant.unitOfSale === 'dozen' || (variant.expectedStock && variant.expectedStock > 0)) ? '#f3f4f6' : 'white', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
+                                  </div>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                    <label style={{ fontWeight: 500, fontSize: '0.875rem' }}>MOQ</label>
+                                    <input type="number" min="1" value={variant.moq} onChange={e => updateVariant(idx, 'moq', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
+                                  </div>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                    <label style={{ fontWeight: 500, fontSize: '0.875rem' }}>Quantity Increment</label>
+                                    <input type="number" min="1" value={variant.quantityIncrement} onChange={e => updateVariant(idx, 'quantityIncrement', e.target.value)} style={{ padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px' }} required />
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* 4. Bulk Pricing Tiers */}
+                              <div>
+                                <h4 style={{ margin: '0 0 1rem 0', color: 'var(--color-text)' }}>Bulk Pricing Tiers</h4>
+                                {variant.priceTiers.length > 0 && (
+                                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '1rem', marginBottom: '1rem' }}>
+                                    {variant.priceTiers.map((tier, tIdx) => (
+                                      <div key={tIdx} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', padding: '0.5rem', border: '1px solid var(--color-border)', borderRadius: '4px', backgroundColor: '#f9f9f9' }}>
+                                        <div style={{ display: 'flex', flexDirection: 'column', flex: 1 }}>
+                                          <label style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>Min Qty ({variant.unitOfSale}s)</label>
+                                          <input type="number" min={isValidPositiveInt(variant.moq) ? parseInt(variant.moq, 10) : undefined} step={isValidPositiveInt(variant.quantityIncrement) ? parseInt(variant.quantityIncrement, 10) : undefined} value={tier.minQuantity} onChange={e => {
+                                            const newVars = [...variants];
+                                            newVars[idx].priceTiers[tIdx].minQuantity = e.target.value;
+                                            setVariants(newVars);
+                                          }} style={{ padding: '0.25rem', border: '1px solid #ddd' }} required />
+                                        </div>
+                                        <div style={{ display: 'flex', flexDirection: 'column', flex: 1 }}>
+                                          <label style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>Price per {variant.unitOfSale} (₹)</label>
+                                          <input type="number" step="0.01" max={!isNaN(parseFloat(variant.price)) ? parseFloat(variant.price) - 0.01 : undefined} value={tier.unitPrice} onChange={e => {
+                                            const newVars = [...variants];
+                                            newVars[idx].priceTiers[tIdx].unitPrice = e.target.value;
+                                            setVariants(newVars);
+                                          }} style={{ padding: '0.25rem', border: '1px solid #ddd' }} required />
+                                          <div style={{ fontSize: '0.7rem', color: '#666', marginTop: '0.25rem' }}>
+                                            ₹{(!isNaN(parseFloat(tier.unitPrice)) && !isNaN(parseInt(variant.piecesPerUnit)) && parseInt(variant.piecesPerUnit) > 0) ? (parseFloat(tier.unitPrice) / parseInt(variant.piecesPerUnit)).toFixed(2) : '0.00'} / pc
+                                          </div>
+                                        </div>
+                                        <button type="button" onClick={() => {
+                                          const newVars = [...variants];
+                                          newVars[idx].priceTiers.splice(tIdx, 1);
+                                          setVariants(newVars);
+                                        }} style={{ color: '#B91C1C', background: 'none', border: 'none', cursor: 'pointer', padding: '0.25rem', marginTop: '0.75rem' }}>✕</button>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                                <button type="button" className="btn btn-secondary"
+                                  disabled={!isValidPositiveInt(variant.moq) || !isValidPositiveInt(variant.quantityIncrement) || !isValidPositiveFloat(variant.price)}
+                                  onClick={() => {
+                                    const newVars = [...variants];
+                                    newVars[idx].priceTiers.push({ minQuantity: (parseInt(variant.moq, 10) + parseInt(variant.quantityIncrement, 10)).toString(), unitPrice: (parseFloat(variant.price) * 0.9).toFixed(2) });
+                                    setVariants(newVars);
+                                  }}>Add Tier</button>
+                              </div>
+
+                              <div style={{ borderTop: '1px solid var(--color-border)', paddingTop: '1rem', display: 'flex', justifyContent: 'flex-end' }}>
+                                {!variant.id && (
+                                  <button type="button" onClick={() => removeVariant(idx)} style={{ color: '#B91C1C', background: 'none', border: 'none', cursor: 'pointer', fontWeight: 500 }}>Remove Variant</button>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
               </div>

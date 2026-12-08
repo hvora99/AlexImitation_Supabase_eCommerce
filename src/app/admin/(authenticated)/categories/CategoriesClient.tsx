@@ -2,7 +2,7 @@
 
 import { useState, useTransition } from 'react';
 import Link from 'next/link';
-import { saveCategory } from './actions';
+import { saveCategory, deleteCategory } from './actions';
 
 export type Category = {
   id: string;
@@ -13,7 +13,11 @@ export type Category = {
   is_active: boolean;
   image_path?: string | null;
   image_url?: string | null;
+  products?: { id: string }[];
+  productCount?: number;
 };
+
+import { generateSlug } from '@/utils/slug';
 
 export default function CategoriesClient({
   initialCategories,
@@ -28,6 +32,8 @@ export default function CategoriesClient({
   const [isPending, startTransition] = useTransition();
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [removeImage, setRemoveImage] = useState(false);
+  const [title, setTitle] = useState('');
+  const [successMsg, setSuccessMsg] = useState('');
 
   if (error) {
     return (
@@ -40,7 +46,9 @@ export default function CategoriesClient({
 
   const handleEdit = (category: Category) => {
     setEditingCategory(category);
+    setTitle(category.title);
     setFormError('');
+    setSuccessMsg('');
     setImageFile(null);
     setRemoveImage(false);
     setView('edit');
@@ -48,7 +56,9 @@ export default function CategoriesClient({
 
   const handleAdd = () => {
     setEditingCategory(null);
+    setTitle('');
     setFormError('');
+    setSuccessMsg('');
     setImageFile(null);
     setRemoveImage(false);
     setView('add');
@@ -65,6 +75,13 @@ export default function CategoriesClient({
   const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setFormError('');
+    setSuccessMsg('');
+
+    if (imageFile && imageFile.size > 5 * 1024 * 1024) {
+      setFormError('Image size must be less than 5MB.');
+      return;
+    }
+
     const formData = new FormData(e.currentTarget);
 
     if (imageFile) {
@@ -83,6 +100,26 @@ export default function CategoriesClient({
         setEditingCategory(null);
       }
     });
+  };
+
+  const handleDelete = (category: Category) => {
+    const pCount = category.products?.length || category.productCount || 0;
+    if (pCount > 0) {
+      alert(`Cannot delete category "${category.title}" because it contains ${pCount} product(s). Please remove or reassign these products first.`);
+      return;
+    }
+    if (window.confirm(`Are you sure you want to permanently delete the category "${category.title}"? This action cannot be undone.`)) {
+      setFormError('');
+      setSuccessMsg('');
+      startTransition(async () => {
+        const result = await deleteCategory(category.id);
+        if (result?.error) {
+          setFormError(result.error);
+        } else if (result?.success) {
+          setSuccessMsg(`Category "${category.title}" was successfully deleted.`);
+        }
+      });
+    }
   };
 
   return (
@@ -104,6 +141,19 @@ export default function CategoriesClient({
         )}
       </div>
 
+      {successMsg && (
+        <div style={{ backgroundColor: '#D1FAE5', color: '#065F46', padding: '1rem', borderRadius: '4px', marginBottom: '1.5rem', fontWeight: 500, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          {successMsg}
+          <button onClick={() => setSuccessMsg('')} style={{ background: 'none', border: 'none', color: '#065F46', cursor: 'pointer', fontSize: '1.25rem', padding: '0 0.5rem' }}>&times;</button>
+        </div>
+      )}
+
+      {formError && view === 'list' && (
+        <div style={{ backgroundColor: '#FEE2E2', color: '#B91C1C', padding: '1rem', borderRadius: '4px', marginBottom: '1.5rem', fontWeight: 500 }}>
+          {formError}
+        </div>
+      )}
+
       {view === 'list' && (
         <div className="surface" style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
@@ -113,6 +163,7 @@ export default function CategoriesClient({
                 <th style={{ padding: '1rem' }}>Title</th>
                 <th style={{ padding: '1rem' }}>Slug</th>
                 <th style={{ padding: '1rem' }}>Description</th>
+                <th style={{ padding: '1rem' }}>Products</th>
                 <th style={{ padding: '1rem' }}>Status</th>
                 <th style={{ padding: '1rem' }}>Actions</th>
               </tr>
@@ -120,7 +171,7 @@ export default function CategoriesClient({
             <tbody>
               {initialCategories.length === 0 ? (
                 <tr>
-                  <td colSpan={6} style={{ padding: '2rem', textAlign: 'center', color: 'var(--color-text-muted)' }}>
+                  <td colSpan={7} style={{ padding: '2rem', textAlign: 'center', color: 'var(--color-text-muted)' }}>
                     No categories found. Add your first category.
                   </td>
                 </tr>
@@ -150,6 +201,11 @@ export default function CategoriesClient({
                       </span>
                     </td>
                     <td style={{ padding: '1rem' }}>
+                      <span style={{ fontWeight: 600, color: 'var(--color-primary-dark)' }}>
+                        {category.products?.length || category.productCount || 0}
+                      </span>
+                    </td>
+                    <td style={{ padding: '1rem' }}>
                       <span style={{
                         padding: '0.25rem 0.5rem',
                         borderRadius: '999px',
@@ -162,9 +218,19 @@ export default function CategoriesClient({
                       </span>
                     </td>
                     <td style={{ padding: '1rem' }}>
-                      <button onClick={() => handleEdit(category)} className="btn btn-secondary" style={{ padding: '0.25rem 0.75rem', fontSize: '0.75rem' }}>
-                        Edit
-                      </button>
+                      <div style={{ display: 'flex', gap: '0.5rem' }}>
+                        <button onClick={() => handleEdit(category)} className="btn btn-secondary" style={{ padding: '0.25rem 0.75rem', fontSize: '0.75rem' }}>
+                          Edit
+                        </button>
+                        <button
+                          onClick={() => handleDelete(category)}
+                          className="btn btn-secondary"
+                          style={{ padding: '0.25rem 0.75rem', fontSize: '0.75rem', color: '#B91C1C', opacity: (category.products?.length || category.productCount || 0) > 0 ? 0.5 : 1, cursor: (category.products?.length || category.productCount || 0) > 0 ? 'not-allowed' : 'pointer' }}
+                          title={(category.products?.length || category.productCount || 0) > 0 ? "Cannot delete category with products" : "Delete category permanently"}
+                        >
+                          Delete
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))
@@ -195,7 +261,8 @@ export default function CategoriesClient({
                 <input
                   type="text"
                   name="title"
-                  defaultValue={editingCategory?.title || ''}
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
                   style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }}
                   required
                 />
@@ -205,9 +272,9 @@ export default function CategoriesClient({
                 <input
                   type="text"
                   name="slug"
-                  defaultValue={editingCategory?.slug || ''}
-                  style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px' }}
-                  required
+                  value={editingCategory ? editingCategory.slug : generateSlug(title)}
+                  style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px', backgroundColor: 'var(--color-bg-cream)', color: 'var(--color-text-muted)' }}
+                  readOnly
                 />
               </div>
             </div>
@@ -230,7 +297,28 @@ export default function CategoriesClient({
                   <img src={editingCategory.image_url} alt="Current" style={{ width: '80px', height: '80px', objectFit: 'cover', borderRadius: '4px' }} />
                   <div>
                     <p style={{ margin: '0 0 0.5rem 0', fontSize: '0.875rem' }}>Current image</p>
-                    <button type="button" onClick={() => setRemoveImage(true)} className="btn btn-secondary" style={{ padding: '0.25rem 0.75rem', fontSize: '0.75rem', color: '#B91C1C' }}>Remove Image</button>
+                    <div style={{ display: 'flex', gap: '0.5rem' }}>
+                      <button type="button" onClick={() => document.getElementById('category-image-upload')?.click()} className="btn btn-secondary" style={{ padding: '0.25rem 0.75rem', fontSize: '0.75rem' }}>Replace Image</button>
+                      <button type="button" onClick={() => setRemoveImage(true)} className="btn btn-secondary" style={{ padding: '0.25rem 0.75rem', fontSize: '0.75rem', color: '#B91C1C' }}>Remove Image</button>
+                    </div>
+                    <input
+                      id="category-image-upload"
+                      type="file"
+                      accept="image/jpeg, image/png, image/webp"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        if (e.target.files && e.target.files[0]) {
+                          if (e.target.files[0].size > 5 * 1024 * 1024) {
+                            setFormError('Image size must be less than 5MB.');
+                            e.target.value = '';
+                            return;
+                          }
+                          setImageFile(e.target.files[0]);
+                          setRemoveImage(false);
+                          setFormError('');
+                        }
+                      }}
+                    />
                   </div>
                 </div>
               ) : (
@@ -240,8 +328,14 @@ export default function CategoriesClient({
                     accept="image/jpeg, image/png, image/webp"
                     onChange={(e) => {
                       if (e.target.files && e.target.files[0]) {
+                        if (e.target.files[0].size > 5 * 1024 * 1024) {
+                          setFormError('Image size must be less than 5MB.');
+                          e.target.value = '';
+                          return;
+                        }
                         setImageFile(e.target.files[0]);
                         setRemoveImage(false);
+                        setFormError('');
                       }
                     }}
                     style={{ padding: '0.5rem', border: '1px dashed var(--color-border)', borderRadius: '4px' }}
