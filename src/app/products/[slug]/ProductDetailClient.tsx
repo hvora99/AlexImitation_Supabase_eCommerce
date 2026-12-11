@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { Product } from '@/types/product';
 import { CATEGORIES } from '@/config/categories';
 import { useCart } from '@/context/CartContext';
-import { formatCurrency } from '@/lib/format';
+import { formatCurrency, formatUnitLabel } from '@/lib/format';
 
 interface ProductDetailClientProps {
   product: Product;
@@ -52,7 +52,7 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
 
   const selectedVariant = isVariable ? activeVariants.find(variant => {
     return Object.keys(attributeOptions).every(key => variant.attributes[key] === selectedAttributes[key]);
-  }) : activeVariants[0];
+  }) : (activeVariants.find(v => v.isDefault) || activeVariants[0]);
 
   const currentMoq = selectedVariant?.moq || 1;
   const currentIncrement = selectedVariant?.quantity_increment || 1;
@@ -62,9 +62,9 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
 
   const currentPrice = selectedVariant ? selectedVariant.price : null;
   const currentComparePrice = selectedVariant ? selectedVariant.compareAtPrice : null;
-    const currentMrp = selectedVariant ? selectedVariant.mrp : null;
-    const currentHsn = selectedVariant ? selectedVariant.hsn_code : null;
-    const currentGst = selectedVariant ? selectedVariant.gst_rate : null;
+  const currentMrp = selectedVariant ? selectedVariant.mrp : null;
+  const currentHsn = selectedVariant ? selectedVariant.hsn_code : null;
+  const currentGst = selectedVariant ? selectedVariant.gst_rate : null;
   const currentStock = selectedVariant ? selectedVariant.stockQuantity : 0;
   const currentSku = selectedVariant ? selectedVariant.sku : null;
 
@@ -133,56 +133,75 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', gap: '3rem' }}>
         {/* Image Gallery */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-          <div style={{
-            width: '100%',
-            aspectRatio: '1/1',
-            backgroundColor: 'var(--color-bg-cream)',
-            border: '1px solid var(--color-border)',
-            borderRadius: '8px',
-            overflow: 'hidden',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center'
-          }}>
-            {product.imageUrls && product.imageUrls.length > 0 ? (
-              /* eslint-disable-next-line @next/next/no-img-element */
-              <img
-                src={product.imageUrls[selectedImageIndex]}
-                alt={`${product.name} - Image ${selectedImageIndex + 1}`}
-                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-              />
-            ) : (
-              <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1" opacity="0.5">
-                <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
-                <circle cx="8.5" cy="8.5" r="1.5"></circle>
-                <polyline points="21 15 16 10 5 21"></polyline>
-              </svg>
-            )}
-          </div>
+          {(() => {
+            const imagesList = product.imageUrls || [];
+            const safeSelectedIndex =
+              imagesList.length > 0 && selectedImageIndex >= 0 && selectedImageIndex < imagesList.length
+                ? selectedImageIndex
+                : 0;
 
-          {product.imageUrls && product.imageUrls.length > 1 && (
-            <div style={{ display: 'flex', gap: '0.5rem', overflowX: 'auto', paddingBottom: '0.5rem' }}>
-              {product.imageUrls.map((url, idx) => (
-                <button
-                  key={idx}
-                  onClick={() => setSelectedImageIndex(idx)}
-                  style={{
-                    width: '80px',
-                    height: '80px',
-                    flexShrink: 0,
-                    border: selectedImageIndex === idx ? '2px solid var(--color-primary)' : '1px solid var(--color-border)',
-                    borderRadius: '4px',
-                    overflow: 'hidden',
-                    padding: 0,
-                    cursor: 'pointer'
-                  }}
-                >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                </button>
-              ))}
-            </div>
-          )}
+            return (
+              <>
+                <div style={{
+                  width: '100%',
+                  aspectRatio: '1/1',
+                  backgroundColor: 'var(--color-bg-cream)',
+                  border: '1px solid var(--color-border)',
+                  borderRadius: '8px',
+                  overflow: 'hidden',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center'
+                }}>
+                  {imagesList.length > 0 ? (
+                    /* eslint-disable-next-line @next/next/no-img-element */
+                    <img
+                      src={imagesList[safeSelectedIndex]}
+                      alt={`${product.name} - Image ${safeSelectedIndex + 1}`}
+                      style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                    />
+                  ) : (
+                    <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1" opacity="0.5" aria-label={`${product.name} image unavailable`}>
+                      <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+                      <circle cx="8.5" cy="8.5" r="1.5"></circle>
+                      <polyline points="21 15 16 10 5 21"></polyline>
+                    </svg>
+                  )}
+                </div>
+
+                {imagesList.length > 1 && (
+                  <div style={{ display: 'flex', gap: '0.5rem', overflowX: 'auto', paddingBottom: '0.5rem' }}>
+                    {imagesList.map((url, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => setSelectedImageIndex(idx)}
+                        aria-label={`View ${product.name} image ${idx + 1}`}
+                        aria-pressed={safeSelectedIndex === idx}
+                        style={{
+                          width: '80px',
+                          height: '80px',
+                          flexShrink: 0,
+                          border: safeSelectedIndex === idx ? '2px solid var(--color-primary)' : '1px solid var(--color-border)',
+                          borderRadius: '4px',
+                          overflow: 'hidden',
+                          padding: 0,
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={url}
+                          alt={`${product.name} thumbnail ${idx + 1}`}
+                          style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                        />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </div>
 
         {/* Product Info */}
@@ -207,18 +226,18 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
             </div>
             {currentUnit !== 'piece' && (
               <div style={{ fontSize: '0.875rem', color: 'var(--color-text-muted)', marginTop: '0.25rem' }}>
-                Sold per {currentUnit} ({currentPpu} pieces)
+                Sold per {currentUnit} ({currentPpu} {formatUnitLabel('piece', currentPpu)})
               </div>
             )}
-              {(currentMrp != null || currentHsn != null || currentGst != null) && (
+              {(currentMrp != null || (currentHsn != null && currentHsn !== '') || currentGst != null) && (
                 <div style={{ fontSize: '0.875rem', color: 'var(--color-text-muted)', marginTop: '0.5rem', display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
                   {currentMrp != null && <span>MRP: {formatCurrency(currentMrp)}</span>}
-                  {currentHsn != null && <span>HSN: {currentHsn}</span>}
-                  {currentGst != null && <span>Tax: {currentGst}% GST</span>}
+                  {currentHsn != null && currentHsn !== '' && <span>HSN Code: {currentHsn}</span>}
+                  {currentGst != null && <span>GST Rate: {currentGst}%</span>}
                 </div>
               )}
             <div style={{ fontSize: '0.875rem', color: 'var(--color-text-muted)', marginTop: '0.25rem' }}>
-              Minimum Order Quantity: {currentMoq} {currentUnit}{currentMoq > 1 ? 's' : ''} (Increments of {currentIncrement})
+              Minimum Order Quantity: {currentMoq} {formatUnitLabel(currentUnit, currentMoq)} (Increments of {currentIncrement})
             </div>
           </div>
 
@@ -268,7 +287,7 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
 
             <div style={{ display: 'flex', alignItems: 'flex-end', gap: '1rem', marginBottom: '1rem' }}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
-                <label htmlFor="quantity" style={{ fontSize: '0.875rem', fontWeight: 500 }}>Quantity ({currentUnit}s)</label>
+                <label htmlFor="quantity" style={{ fontSize: '0.875rem', fontWeight: 500 }}>Quantity ({formatUnitLabel(currentUnit, 2)})</label>
                 <input
                   type="number"
                   id="quantity"

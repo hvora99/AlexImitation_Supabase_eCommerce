@@ -8,7 +8,8 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const { data: products } = await supabase
     .from('products')
     .select('slug, updated_at')
-    .eq('is_active', true);
+    .eq('is_active', true)
+    .is('archived_at', null);
 
   const { data: categories } = await supabase
     .from('categories')

@@ -6,6 +6,49 @@ import { revalidatePath } from 'next/cache';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { getCanonicalAttributes } from '@/utils/attributes';
 import { generateSlug } from '@/utils/slug';
+import {
+  cleanupOrphanProductImages,
+  replaceProductImagesViaRpc,
+  validateProductImageOrdersInput,
+  type ProductImageCleanupClient,
+  type ProductImageRpcClient,
+} from '@/lib/product-image-cleanup';
+import {
+  MAX_PRODUCT_IMAGES,
+  RFC4122_UUID_REGEX,
+  resolveCreationReconciliation,
+  uploadSingleProductImage,
+  type CreationAttemptFingerprint,
+  type CreationAttemptRecord,
+  type ExpectedProductImageSnapshotEntry,
+  type ProductReconciliationCandidate,
+} from '@/lib/product-images';
+
+const CREATION_ATTEMPT_TTL_MS = 30 * 60 * 1000;
+const CREATION_ATTEMPT_MAX_ENTRIES = 500;
+
+const globalForCreateAttempts = globalThis as typeof globalThis & {
+  __alexProductCreateAttempts?: Map<string, CreationAttemptRecord>;
+};
+
+function getCreationAttemptLedger(): Map<string, CreationAttemptRecord> {
+  if (!globalForCreateAttempts.__alexProductCreateAttempts) {
+    globalForCreateAttempts.__alexProductCreateAttempts = new Map();
+  }
+  const map = globalForCreateAttempts.__alexProductCreateAttempts;
+  const now = Date.now();
+  for (const [k, v] of map.entries()) {
+    if (now - v.startedAtMs > CREATION_ATTEMPT_TTL_MS) {
+      map.delete(k);
+    }
+  }
+  while (map.size > CREATION_ATTEMPT_MAX_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (!oldestKey) break;
+    map.delete(oldestKey);
+  }
+  return map;
+}
 
 function getAdminSupabase() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -22,6 +65,22 @@ function getAdminSupabase() {
   return createSupabaseClient(url, key);
 }
 
+function revalidateProductCatalogPaths(slug?: string | null, oldSlug?: string | null) {
+  revalidatePath('/admin');
+  revalidatePath('/admin/products');
+  revalidatePath('/products');
+  revalidatePath('/');
+  revalidatePath('/products/[slug]', 'page');
+  revalidatePath('/categories/[slug]', 'page');
+
+  if (oldSlug && oldSlug !== slug) {
+    revalidatePath(`/products/${oldSlug}`);
+  }
+  if (slug) {
+    revalidatePath(`/products/${slug}`);
+  }
+}
+
 export async function getProductImages(productId: string) {
   await requireAdminUser();
   const supabase = await createClient();
@@ -29,7 +88,8 @@ export async function getProductImages(productId: string) {
     .from('product_images')
     .select('id, url, display_order')
     .eq('product_id', productId)
-    .order('display_order', { ascending: true });
+    .order('display_order', { ascending: true })
+    .order('id', { ascending: true });
 
   if (error || !data) return { error: error?.message || 'Failed to load images' };
 
@@ -46,22 +106,442 @@ export async function getProductImages(productId: string) {
     }
   }
 
-  const images = data.map(d => ({
+  const images = data.map((d, idx) => ({
     id: d.id,
     path: d.url,
     signedUrl: signedUrlsMap[d.url] || '',
-    displayOrder: d.display_order
+    displayOrder: d.display_order ?? idx,
   }));
 
-  return { images };
+  const expectedImages: ExpectedProductImageSnapshotEntry[] = data.map((d, idx) => ({
+    id: d.id,
+    display_order: d.display_order ?? idx,
+  }));
+
+  return { images, expectedImages };
+}
+
+export async function uploadProductImageAction(formData: FormData) {
+  try {
+    await requireAdminUser();
+    const supabase = await createClient();
+
+    const file = formData.get('file');
+    if (!(file instanceof File)) {
+      return { error: 'No image file provided for upload.' };
+    }
+
+    const productIdRaw = formData.get('productId');
+    const productId = typeof productIdRaw === 'string' && productIdRaw.trim() ? productIdRaw.trim() : null;
+
+    // Inspect binary header + size before allocating/uploading full payload beyond limit
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    return await uploadSingleProductImage({
+      storage: supabase.storage,
+      file: {
+        name: file.name,
+        size: file.size,
+        type: file.type,
+        bytes,
+      },
+      productId,
+    });
+  } catch (e: unknown) {
+    if (e && typeof e === 'object' && 'digest' in e && typeof e.digest === 'string' && e.digest.startsWith('NEXT_REDIRECT')) {
+      throw e;
+    }
+    console.error('Error uploading product image:', e);
+    return { error: 'An unexpected error occurred while uploading the image.' };
+  }
+}
+
+export interface HydratedVariantSummary {
+  id: string;
+  sku: string;
+  attributes: Record<string, string>;
+  stock_quantity: number;
+  is_default: boolean;
+  is_active: boolean;
+}
+
+async function hydratePersistedProductSummary(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  productId: string,
+  fallbackSlug: string,
+  fallbackVariantId = ''
+): Promise<{
+  slug: string;
+  sku: string;
+  variantId: string;
+  variants: HydratedVariantSummary[];
+}> {
+  const [{ data: productRow }, { data: variantRows }] = await Promise.all([
+    supabase
+      .from('products')
+      .select('id, slug')
+      .eq('id', productId)
+      .maybeSingle(),
+    supabase
+      .from('product_variants')
+      .select('id, sku, attributes, stock_quantity, is_default, is_active')
+      .eq('product_id', productId),
+  ]);
+
+  const variants: HydratedVariantSummary[] = Array.isArray(variantRows)
+    ? variantRows.map((v) => ({
+        id: String(v.id),
+        sku: String(v.sku || ''),
+        attributes:
+          v.attributes && typeof v.attributes === 'object'
+            ? (v.attributes as Record<string, string>)
+            : {},
+        stock_quantity: typeof v.stock_quantity === 'number' ? v.stock_quantity : 0,
+        is_default: Boolean(v.is_default),
+        is_active: Boolean(v.is_active),
+      }))
+    : [];
+
+  const defaultVariant =
+    variants.find((v) => v.is_default) ||
+    variants.find((v) => v.id === fallbackVariantId) ||
+    variants[0];
+
+  return {
+    slug: productRow?.slug || fallbackSlug,
+    sku: defaultVariant?.sku || '',
+    variantId: defaultVariant?.id || fallbackVariantId,
+    variants,
+  };
+}
+
+export async function attachProductImagesAction({
+  productId,
+  altText,
+  imageOrders,
+  expectedImages,
+  deletedImages,
+  slug,
+  oldSlug,
+}: {
+  productId: string;
+  altText: string;
+  imageOrders: unknown;
+  expectedImages: unknown;
+  deletedImages: unknown;
+  slug?: string | null;
+  oldSlug?: string | null;
+}) {
+  try {
+    await requireAdminUser();
+    if (!productId || !RFC4122_UUID_REGEX.test(productId)) {
+      return { error: 'Valid product ID is required to save images.' };
+    }
+
+    const validation = validateProductImageOrdersInput({
+      imageOrders,
+      deletedImages,
+      expectedImages,
+      productId,
+      hasExistingProduct: true,
+      maxImages: MAX_PRODUCT_IMAGES,
+    });
+
+    if (!validation.valid) {
+      return { error: validation.error };
+    }
+
+    const supabase = await createClient();
+    const rpcResult = await replaceProductImagesViaRpc({
+      supabase: supabase as unknown as ProductImageRpcClient,
+      productId,
+      altText,
+      orders: validation.orders,
+      expectedSnapshot: validation.expectedSnapshot,
+      deletedIds: validation.deletedIds,
+      maxImages: MAX_PRODUCT_IMAGES,
+    });
+
+    revalidateProductCatalogPaths(slug, oldSlug);
+
+    if (!rpcResult.success) {
+      return {
+        error: rpcResult.error || 'Failed to save product images.',
+        isStaleEdit: rpcResult.isStaleEdit,
+      };
+    }
+
+    const refreshed = await getProductImages(productId);
+    return {
+      success: true as const,
+      warning: rpcResult.warning,
+      images: 'images' in refreshed ? refreshed.images : [],
+      expectedImages:
+        'expectedImages' in refreshed
+          ? refreshed.expectedImages
+          : rpcResult.expectedSnapshot || [],
+    };
+  } catch (e: unknown) {
+    if (
+      e &&
+      typeof e === 'object' &&
+      'digest' in e &&
+      typeof e.digest === 'string' &&
+      e.digest.startsWith('NEXT_REDIRECT')
+    ) {
+      throw e;
+    }
+    console.error('Error attaching product images:', e);
+    return { error: 'An unexpected error occurred while attaching product images.' };
+  }
+}
+
+export async function reconcileCreatedProductAction({
+  creationRequestId,
+  name,
+  baseSlug,
+  productType = 'simple',
+  categoryId = null,
+  brand = null,
+  material = null,
+  price = null,
+  variantCount = 1,
+  excludedProductIds = [],
+  attemptStartedAtIso,
+}: {
+  creationRequestId?: string;
+  name: string;
+  baseSlug: string;
+  productType?: 'simple' | 'variable';
+  categoryId?: string | null;
+  brand?: string | null;
+  material?: string | null;
+  price?: number | null;
+  variantCount?: number;
+  excludedProductIds?: string[];
+  attemptStartedAtIso?: string;
+}) {
+  try {
+    const adminUser = await requireAdminUser();
+    const trimmedName = name.trim();
+    const trimmedSlug = baseSlug.trim();
+    if (!trimmedName || !trimmedSlug) {
+      return { error: 'Product name and slug are required to verify saved product state.' };
+    }
+
+    const supabase = await createClient();
+    const ledger = getCreationAttemptLedger();
+    const normalizedRequestId =
+      creationRequestId && RFC4122_UUID_REGEX.test(creationRequestId.trim())
+        ? creationRequestId.trim().toLowerCase()
+        : null;
+    const ledgerKey = normalizedRequestId ? `${adminUser.id}:${normalizedRequestId}` : null;
+    const ledgerRecord = ledgerKey ? ledger.get(ledgerKey) ?? null : null;
+
+    const fingerprint: CreationAttemptFingerprint = {
+      name: trimmedName,
+      baseSlug: trimmedSlug,
+      productType,
+      categoryId,
+      brand,
+      material,
+      price,
+      variantCount,
+    };
+
+    const parsedStartedAtMs = attemptStartedAtIso ? Date.parse(attemptStartedAtIso) : NaN;
+    const attemptStartedAtMs = Number.isFinite(parsedStartedAtMs) ? parsedStartedAtMs : null;
+
+    if (ledgerRecord?.status === 'in_flight' || ledgerRecord?.status === 'failed') {
+      const immediate = resolveCreationReconciliation({
+        ledgerRecord,
+        candidates: [],
+        fingerprint,
+        excludedIds: excludedProductIds,
+        attemptStartedAtMs,
+      });
+      if (immediate.status === 'in_flight') {
+        return { status: 'in_flight' as const, message: immediate.message };
+      }
+      if (immediate.status === 'definitely_not_created') {
+        return {
+          status: 'definitely_not_created' as const,
+          error: immediate.error,
+          message: immediate.message,
+        };
+      }
+    }
+
+    if (ledgerRecord?.status === 'completed') {
+      const { data: persistedRow, error: persistedErr } = await supabase
+        .from('products')
+        .select('id, slug, product_type')
+        .eq('id', ledgerRecord.productId)
+        .maybeSingle();
+
+      if (persistedErr) {
+        return { error: 'Could not load the confirmed product record from the database.' };
+      }
+
+      if (persistedRow) {
+        const [hydrated, imgRes] = await Promise.all([
+          hydratePersistedProductSummary(supabase, persistedRow.id, persistedRow.slug),
+          getProductImages(persistedRow.id),
+        ]);
+
+        return {
+          status: 'found' as const,
+          productId: persistedRow.id,
+          slug: hydrated.slug,
+          sku: hydrated.sku,
+          variantId: hydrated.variantId,
+          productType: persistedRow.product_type,
+          variants: hydrated.variants,
+          images: 'images' in imgRes ? imgRes.images : [],
+          expectedImages: 'expectedImages' in imgRes ? imgRes.expectedImages : [],
+        };
+      }
+    }
+
+    const cutoffMs = attemptStartedAtMs
+      ? Math.max(attemptStartedAtMs - 5000, Date.now() - 15 * 60 * 1000)
+      : Date.now() - 15 * 60 * 1000;
+    const cutoffIso = new Date(cutoffMs).toISOString();
+
+    const { data: rawCandidates, error } = await supabase
+      .from('products')
+      .select('id, name, slug, product_type, category_id, brand, material, price, created_at, product_variants(id)')
+      .eq('name', trimmedName)
+      .ilike('slug', `${trimmedSlug}%`)
+      .gte('created_at', cutoffIso)
+      .order('created_at', { ascending: false })
+      .limit(10);
+
+    if (error) {
+      return { error: 'Could not query existing products for reconciliation.' };
+    }
+
+    const candidates: ProductReconciliationCandidate[] = (rawCandidates || []).map((row) => ({
+      id: row.id,
+      name: row.name,
+      slug: row.slug,
+      productType: row.product_type === 'variable' ? 'variable' : 'simple',
+      categoryId: row.category_id ?? null,
+      brand: row.brand ?? null,
+      material: row.material ?? null,
+      price: row.price !== null && row.price !== undefined ? Number(row.price) : null,
+      variantCount: Array.isArray(row.product_variants) ? row.product_variants.length : 0,
+      createdAtMs: row.created_at ? Date.parse(row.created_at) : null,
+    }));
+
+    const resolution = resolveCreationReconciliation({
+      ledgerRecord,
+      candidates,
+      fingerprint,
+      excludedIds: excludedProductIds,
+      attemptStartedAtMs,
+    });
+
+    if (resolution.status === 'in_flight') {
+      return { status: 'in_flight' as const, message: resolution.message };
+    }
+
+    if (resolution.status === 'definitely_not_created') {
+      return {
+        status: 'definitely_not_created' as const,
+        error: resolution.error,
+        message: resolution.message,
+      };
+    }
+
+    if (resolution.status === 'found') {
+      const matchedRow = (rawCandidates || []).find((r) => r.id === resolution.productId);
+      const [hydrated, imgRes] = await Promise.all([
+        hydratePersistedProductSummary(supabase, resolution.productId, matchedRow?.slug || trimmedSlug),
+        getProductImages(resolution.productId),
+      ]);
+
+      return {
+        status: 'found' as const,
+        productId: resolution.productId,
+        slug: hydrated.slug,
+        sku: hydrated.sku,
+        variantId: hydrated.variantId,
+        productType: matchedRow?.product_type || productType,
+        variants: hydrated.variants,
+        images: 'images' in imgRes ? imgRes.images : [],
+        expectedImages: 'expectedImages' in imgRes ? imgRes.expectedImages : [],
+      };
+    }
+
+    return {
+      status: 'uncertain' as const,
+      reason: resolution.reason,
+      message: resolution.message,
+    };
+  } catch (e: unknown) {
+    if (
+      e &&
+      typeof e === 'object' &&
+      'digest' in e &&
+      typeof e.digest === 'string' &&
+      e.digest.startsWith('NEXT_REDIRECT')
+    ) {
+      throw e;
+    }
+    console.error('Error reconciling created product:', e);
+    return { error: 'An unexpected error occurred while checking whether the product was saved.' };
+  }
 }
 
 export async function saveProduct(formData: FormData) {
+  let creationAttemptKey: string | null = null;
+  let creationAttemptStartedAtMs = Date.now();
+  let creationAttemptPreExistingIds: string[] = [];
+  let ledgerMarkedActiveByThisCall = false;
+
+  const markCreationAttemptFailed = (errorMsg: string) => {
+    if (!creationAttemptKey || !ledgerMarkedActiveByThisCall) return;
+    getCreationAttemptLedger().set(creationAttemptKey, {
+      status: 'failed',
+      startedAtMs: creationAttemptStartedAtMs,
+      completedAtMs: Date.now(),
+      error: errorMsg,
+    });
+    ledgerMarkedActiveByThisCall = false;
+  };
+
   try {
-    await requireAdminUser(); // 1. Secure check
+    const adminUser = await requireAdminUser(); // 1. Secure check
     const supabase = await createClient();
 
     const id = formData.get('id') as string;
+    const creationRequestIdRaw = ((formData.get('creationRequestId') as string | null) || '').trim();
+    if (!id && RFC4122_UUID_REGEX.test(creationRequestIdRaw)) {
+      creationAttemptKey = `${adminUser.id}:${creationRequestIdRaw.toLowerCase()}`;
+      const existingAttempt = getCreationAttemptLedger().get(creationAttemptKey);
+      if (existingAttempt?.status === 'in_flight') {
+        return {
+          error:
+            'An earlier creation request for this product is still processing on the server. Click Verify Saved Product to confirm before submitting again.',
+          isAmbiguousCreate: true,
+        };
+      }
+      if (existingAttempt?.status === 'completed') {
+        const hydratedExisting = await hydratePersistedProductSummary(
+          supabase,
+          existingAttempt.productId,
+          existingAttempt.slug
+        );
+        return {
+          success: true,
+          productId: existingAttempt.productId,
+          variantId: hydratedExisting.variantId,
+          slug: hydratedExisting.slug,
+          sku: hydratedExisting.sku,
+          variants: hydratedExisting.variants,
+        };
+      }
+    }
     const name = formData.get('name') as string;
     const slug = formData.get('slug') as string;
     const oldSlug = formData.get('oldSlug') as string;
@@ -92,31 +572,43 @@ export async function saveProduct(formData: FormData) {
     const height_cm_str = formData.get('height_cm') as string;
     const is_fragile = formData.get('isFragile') === 'on';
 
+    const skipImageSync = formData.get('skipImageSync') === 'true';
     const deletedImagesStr = formData.get('deletedImages') as string;
-    const deletedImages = deletedImagesStr ? JSON.parse(deletedImagesStr) : [];
     const imageOrdersStr = formData.get('imageOrders') as string;
-    const imageOrders = imageOrdersStr ? JSON.parse(imageOrdersStr) : []; // [{id?: string, isNew: boolean, index: number}]
+    const expectedImagesStr = formData.get('expectedImages') as string;
 
-    const imageFiles = formData.getAll('images') as File[];
-    const primaryImageIndexStr = formData.get('primaryImageIndex') as string;
-    const primaryImageIndex = parseInt(primaryImageIndexStr, 10) || 0;
-
-    const validImageFiles = imageFiles.filter(f => f instanceof File && f.size > 0);
-    const MAX_FILES = 10;
-    const MAX_SIZE_MB = 5;
-    const VALID_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/avif'];
-
-    if (validImageFiles.length > MAX_FILES) {
-      return { error: `You can only upload up to ${MAX_FILES} images at once.` };
+    let parsedDeletedImages: unknown = [];
+    let parsedImageOrders: unknown = [];
+    let parsedExpectedImages: unknown = [];
+    try {
+      parsedDeletedImages = deletedImagesStr ? JSON.parse(deletedImagesStr) : [];
+      parsedImageOrders = imageOrdersStr ? JSON.parse(imageOrdersStr) : [];
+      parsedExpectedImages = expectedImagesStr ? JSON.parse(expectedImagesStr) : [];
+    } catch {
+      return { error: 'Invalid image metadata format.' };
     }
 
-    for (const file of validImageFiles) {
-      if (!VALID_TYPES.includes(file.type)) {
-        return { error: `Invalid file type for ${file.name}. Only JPEG, PNG, WebP, and AVIF are allowed.` };
-      }
-      if (file.size > MAX_SIZE_MB * 1024 * 1024) {
-        return { error: `File ${file.name} exceeds the ${MAX_SIZE_MB}MB size limit.` };
-      }
+    const legacyInlineFiles = formData
+      .getAll('images')
+      .filter((f): f is File => f instanceof File && f.size > 0);
+    if (legacyInlineFiles.length > 0) {
+      return {
+        error: 'Images must be uploaded individually before saving the product.',
+      };
+    }
+
+    const imageValidation = skipImageSync
+      ? null
+      : validateProductImageOrdersInput({
+          imageOrders: parsedImageOrders,
+          deletedImages: parsedDeletedImages,
+          expectedImages: parsedExpectedImages,
+          productId: id || undefined,
+          hasExistingProduct: Boolean(id),
+          maxImages: MAX_PRODUCT_IMAGES,
+        });
+    if (imageValidation && !imageValidation.valid) {
+      return { error: imageValidation.error };
     }
 
     if (!name || (id && !slug)) {
@@ -176,6 +668,21 @@ export async function saveProduct(formData: FormData) {
 
     let productId = id;
     let finalVariantId = variantId;
+    let persistedSlug = slug || '';
+
+    if (id && is_active) {
+      const { data: existingProduct, error: existingProductError } = await supabase
+        .from('products')
+        .select('archived_at')
+        .eq('id', id)
+        .single();
+      if (existingProductError) {
+        return { error: 'Failed to verify product archive status.' };
+      }
+      if (existingProduct?.archived_at) {
+        return { error: 'Archived products cannot be activated. Please restore the product first.' };
+      }
+    }
 
     if (productType === 'variable') {
       const parsedVariants = JSON.parse(variantsStr);
@@ -246,6 +753,31 @@ export async function saveProduct(formData: FormData) {
         productId = data.product_id;
       } else {
         const baseSlug = generateSlug(name) || 'product';
+        if (creationAttemptKey) {
+          creationAttemptStartedAtMs = Date.now();
+          const { data: preRows } = await supabase
+            .from('products')
+            .select('id')
+            .eq('name', name.trim())
+            .ilike('slug', `${baseSlug}%`);
+          creationAttemptPreExistingIds = (preRows || []).map((r) => r.id);
+          getCreationAttemptLedger().set(creationAttemptKey, {
+            status: 'in_flight',
+            startedAtMs: creationAttemptStartedAtMs,
+            fingerprint: {
+              name: name.trim(),
+              baseSlug,
+              productType: 'variable',
+              categoryId: category_id,
+              brand,
+              material,
+              price: null,
+              variantCount: parsedVariants.length,
+            },
+            preExistingIds: creationAttemptPreExistingIds,
+          });
+          ledgerMarkedActiveByThisCall = true;
+        }
         let currentSlug = baseSlug;
         let suffix = 2;
         let inserted = false;
@@ -275,14 +807,29 @@ export async function saveProduct(formData: FormData) {
               currentSlug = `${baseSlug}-${suffix}`;
               suffix++;
             } else {
+              markCreationAttemptFailed(varError.message);
               return { error: varError.message };
             }
           } else {
             productId = data.product_id;
+            persistedSlug = currentSlug;
             inserted = true;
+            if (creationAttemptKey && ledgerMarkedActiveByThisCall) {
+              getCreationAttemptLedger().set(creationAttemptKey, {
+                status: 'completed',
+                startedAtMs: creationAttemptStartedAtMs,
+                completedAtMs: Date.now(),
+                productId,
+                slug: persistedSlug,
+              });
+              ledgerMarkedActiveByThisCall = false;
+            }
           }
         }
-        if (!inserted) return { error: 'Could not generate a unique slug after maximum attempts.' };
+        if (!inserted) {
+          markCreationAttemptFailed('Could not generate a unique slug after maximum attempts.');
+          return { error: 'Could not generate a unique slug after maximum attempts.' };
+        }
       }
     } else {
       if (id) {
@@ -388,6 +935,32 @@ export async function saveProduct(formData: FormData) {
           }
         }
 
+        if (creationAttemptKey) {
+          creationAttemptStartedAtMs = Date.now();
+          const { data: preRows } = await supabase
+            .from('products')
+            .select('id')
+            .eq('name', name.trim())
+            .ilike('slug', `${baseSlug}%`);
+          creationAttemptPreExistingIds = (preRows || []).map((r) => r.id);
+          getCreationAttemptLedger().set(creationAttemptKey, {
+            status: 'in_flight',
+            startedAtMs: creationAttemptStartedAtMs,
+            fingerprint: {
+              name: name.trim(),
+              baseSlug,
+              productType: 'simple',
+              categoryId: category_id,
+              brand,
+              material,
+              price,
+              variantCount: 1,
+            },
+            preExistingIds: creationAttemptPreExistingIds,
+          });
+          ledgerMarkedActiveByThisCall = true;
+        }
+
         while (!inserted && suffix <= MAX_RETRIES + 1) {
           const { data, error } = await supabase.rpc('create_simple_product_with_variant_v4', {
             p_name: name,
@@ -427,116 +1000,221 @@ export async function saveProduct(formData: FormData) {
               currentSlug = `${baseSlug}-${suffix}`;
               suffix++;
             } else if (error.code === '23502' && error.message?.includes('sku')) {
-              return { error: 'SKU generation is not configured. Please ensure database migration 0004 is applied.' };
+              const skuErr = 'SKU generation is not configured. Please ensure database migration 0004 is applied.';
+              markCreationAttemptFailed(skuErr);
+              return { error: skuErr };
             } else {
+              markCreationAttemptFailed(error.message);
               return { error: error.message };
             }
           } else {
             productId = data.product_id;
             finalVariantId = data.variant_id;
+            persistedSlug = currentSlug;
             inserted = true;
+            if (creationAttemptKey && ledgerMarkedActiveByThisCall) {
+              getCreationAttemptLedger().set(creationAttemptKey, {
+                status: 'completed',
+                startedAtMs: creationAttemptStartedAtMs,
+                completedAtMs: Date.now(),
+                productId,
+                slug: persistedSlug,
+              });
+              ledgerMarkedActiveByThisCall = false;
+            }
           }
         }
-        if (!inserted) return { error: 'Could not generate a unique slug after maximum attempts.' };
-      }
-    }
-
-    const imageErrors: string[] = [];
-
-    // Handle existing image deletion
-    if (deletedImages.length > 0 && productId) {
-      const { data: imagesToDelete, error: selectError } = await supabase
-        .from('product_images')
-        .select('url')
-        .eq('product_id', productId)
-        .in('id', deletedImages);
-
-      if (selectError) {
-        imageErrors.push('Failed to verify images for deletion.');
-      } else if (imagesToDelete && imagesToDelete.length > 0) {
-        const paths = imagesToDelete.map(img => img.url);
-        const { error: storageError } = await supabase.storage.from('product-images').remove(paths);
-        if (storageError) {
-           imageErrors.push('Failed to remove some images from storage.');
-        } else {
-           const { error: deleteError } = await supabase.from('product_images').delete().eq('product_id', productId).in('id', deletedImages);
-           if (deleteError) {
-             imageErrors.push('Failed to remove some image records from database.');
-           }
+        if (!inserted) {
+          markCreationAttemptFailed('Could not generate a unique slug after maximum attempts.');
+          return { error: 'Could not generate a unique slug after maximum attempts.' };
         }
       }
     }
 
-    // Handle new uploads and reordering
-    let uploadIndex = 0;
-    for (let i = 0; i < imageOrders.length; i++) {
-      const orderDef = imageOrders[i];
-      let order = i;
-      if (i === primaryImageIndex) {
-        order = 0; // The primary image should have display_order 0, others > 0
-      } else if (i < primaryImageIndex && primaryImageIndex > 0) {
-        order = i + 1; // shift others down
-      }
+    const hydrated = await hydratePersistedProductSummary(
+      supabase,
+      productId,
+      persistedSlug,
+      finalVariantId
+    );
 
-      if (orderDef.isNew) {
-        const file = validImageFiles[uploadIndex++];
-        if (file) {
-          const fileExt = file.name.split('.').pop()?.toLowerCase() || '';
-          const nameWithoutExt = file.name.substring(0, file.name.lastIndexOf('.')) || file.name;
-          const safeFilename = nameWithoutExt.replace(/[^a-zA-Z0-9]/g, '_');
-          const path = `${productId}/${Date.now()}_${i}_${safeFilename}.${fileExt}`;
-
-          const { data: uploadData, error: uploadError } = await supabase.storage
-            .from('product-images')
-            .upload(path, file);
-
-          if (uploadError || !uploadData) {
-            imageErrors.push(`Failed to upload image ${file.name}.`);
-          } else {
-            const { error: insertError } = await supabase.from('product_images').insert({
-              product_id: productId,
-              url: uploadData.path,
-              alt_text: name,
-              display_order: order
-            });
-            if (insertError) imageErrors.push(`Failed to save image record for ${file.name}.`);
-          }
-        }
-      } else if (orderDef.id) {
-        // Update existing image order scoped to product
-        const { error: updateOrderError } = await supabase.from('product_images')
-          .update({ display_order: order })
-          .eq('id', orderDef.id)
-          .eq('product_id', productId);
-        if (updateOrderError) imageErrors.push(`Failed to update display order for image ${orderDef.id}.`);
-      }
-    }
-
-    revalidatePath('/admin/products');
-    revalidatePath('/products');
-    revalidatePath('/');
-    revalidatePath('/products/[slug]', 'page');
-    revalidatePath('/categories/[slug]', 'page');
-
-    if (oldSlug && oldSlug !== slug) {
-       revalidatePath(`/products/${oldSlug}`);
-    }
-    revalidatePath(`/products/${slug}`);
-
-    if (imageErrors.length > 0) {
+    if (skipImageSync || !imageValidation || !imageValidation.valid) {
+      revalidateProductCatalogPaths(hydrated.slug, oldSlug);
       return {
-        error: `Product saved successfully, but some image operations failed: ${imageErrors.join(' ')}`,
+        success: true,
         productId,
-        variantId: finalVariantId
+        variantId: hydrated.variantId,
+        slug: hydrated.slug,
+        sku: hydrated.sku,
+        variants: hydrated.variants,
       };
     }
 
+    const rpcResult = await replaceProductImagesViaRpc({
+      supabase: supabase as unknown as ProductImageRpcClient,
+      productId,
+      altText: name,
+      orders: imageValidation.orders,
+      expectedSnapshot: imageValidation.expectedSnapshot,
+      deletedIds: imageValidation.deletedIds,
+      maxImages: MAX_PRODUCT_IMAGES,
+    });
+
+    revalidateProductCatalogPaths(hydrated.slug, oldSlug);
+
+    if (!rpcResult.success) {
+      return {
+        error: rpcResult.error || 'Product saved, but saving image changes failed.',
+        isStaleEdit: rpcResult.isStaleEdit,
+        productId,
+        variantId: hydrated.variantId,
+        slug: hydrated.slug,
+        sku: hydrated.sku,
+        variants: hydrated.variants,
+      };
+    }
+
+    return {
+      success: true,
+      warning: rpcResult.warning,
+      productId,
+      variantId: hydrated.variantId,
+      slug: hydrated.slug,
+      sku: hydrated.sku,
+      variants: hydrated.variants,
+      expectedImages: rpcResult.expectedSnapshot,
+    };
+  } catch (e: unknown) {
+    if (e && typeof e === 'object' && 'digest' in e && typeof e.digest === 'string' && e.digest.startsWith('NEXT_REDIRECT')) {
+      throw e;
+    }
+    if (creationAttemptKey && ledgerMarkedActiveByThisCall) {
+      getCreationAttemptLedger().set(creationAttemptKey, {
+        status: 'uncertain',
+        startedAtMs: creationAttemptStartedAtMs,
+        completedAtMs: Date.now(),
+        preExistingIds: creationAttemptPreExistingIds,
+      });
+      ledgerMarkedActiveByThisCall = false;
+    }
+    console.error('Error saving product:', e);
+    return {
+      error: 'An unexpected error occurred while saving.',
+      isAmbiguousCreate: Boolean(creationAttemptKey),
+    };
+  }
+}
+
+export async function archiveProductAction(productId: string) {
+  try {
+    await requireAdminUser();
+    if (!productId || typeof productId !== 'string') {
+      return { error: 'Product ID is required.' };
+    }
+
+    const supabase = await createClient();
+    const { data: productRow } = await supabase
+      .from('products')
+      .select('slug')
+      .eq('id', productId)
+      .maybeSingle();
+
+    const { data, error } = await supabase.rpc('archive_product', {
+      p_product_id: productId,
+    });
+
+    if (error) {
+      return { error: error.message };
+    }
+
+    revalidateProductCatalogPaths(productRow?.slug);
+    return { success: true, archivedAt: data?.archived_at ?? null };
+  } catch (e: unknown) {
+    if (e && typeof e === 'object' && 'digest' in e && typeof e.digest === 'string' && e.digest.startsWith('NEXT_REDIRECT')) {
+      throw e;
+    }
+    console.error('Error archiving product:', e);
+    return { error: 'An unexpected error occurred while archiving the product.' };
+  }
+}
+
+export async function restoreProductAction(productId: string) {
+  try {
+    await requireAdminUser();
+    if (!productId || typeof productId !== 'string') {
+      return { error: 'Product ID is required.' };
+    }
+
+    const supabase = await createClient();
+    const { data: productRow } = await supabase
+      .from('products')
+      .select('slug')
+      .eq('id', productId)
+      .maybeSingle();
+
+    const { error } = await supabase.rpc('restore_product', {
+      p_product_id: productId,
+    });
+
+    if (error) {
+      return { error: error.message };
+    }
+
+    revalidateProductCatalogPaths(productRow?.slug);
     return { success: true };
   } catch (e: unknown) {
     if (e && typeof e === 'object' && 'digest' in e && typeof e.digest === 'string' && e.digest.startsWith('NEXT_REDIRECT')) {
       throw e;
     }
-    console.error('Error saving product:', e);
-    return { error: 'An unexpected error occurred while saving.' };
+    console.error('Error restoring product:', e);
+    return { error: 'An unexpected error occurred while restoring the product.' };
+  }
+}
+
+export async function permanentlyDeleteProductAction(productId: string) {
+  try {
+    await requireAdminUser();
+    if (!productId || typeof productId !== 'string') {
+      return { error: 'Product ID is required.' };
+    }
+
+    const supabase = await createClient();
+    const { data: productRow } = await supabase
+      .from('products')
+      .select('slug')
+      .eq('id', productId)
+      .maybeSingle();
+
+    const { data, error } = await supabase.rpc('delete_product_permanently', {
+      p_product_id: productId,
+    });
+
+    if (error) {
+      return { error: error.message };
+    }
+
+    const rawOrphanPaths: unknown[] = Array.isArray(data?.orphan_image_paths)
+      ? data.orphan_image_paths
+      : [];
+
+    const { imageCleanupSuccess, warning } = await cleanupOrphanProductImages({
+      supabase: supabase as unknown as ProductImageCleanupClient,
+      productId,
+      candidatePaths: rawOrphanPaths,
+      concurrentAttachmentSafetyEstablished: false,
+    });
+
+    revalidateProductCatalogPaths(productRow?.slug);
+    return {
+      success: true,
+      imageCleanupSuccess,
+      warning,
+    };
+  } catch (e: unknown) {
+    if (e && typeof e === 'object' && 'digest' in e && typeof e.digest === 'string' && e.digest.startsWith('NEXT_REDIRECT')) {
+      throw e;
+    }
+    console.error('Error permanently deleting product:', e);
+    return { error: 'An unexpected error occurred while permanently deleting the product.' };
   }
 }

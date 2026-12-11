@@ -1,13 +1,13 @@
 'use client';
 
-import React, { useState, useEffect, useTransition } from 'react';
+import React, { useState, useEffect, useRef, useTransition } from 'react';
 import Link from 'next/link';
 import Script from 'next/script';
 import { useCart } from '@/context/CartContext';
-import { getCartVariants, CartVariantDetails } from '@/app/cart/actions';
+import { getCartVariants, getShippingQuoteAction, CartVariantDetails, type ShippingQuote } from '@/app/cart/actions';
 import { placeOrderAction, verifyPaymentAction } from './actions';
-import { SHIPPING_CHARGE } from '@/lib/constants';
-import { formatCurrency } from '@/lib/format';
+import { formatCurrency, formatUnitLabel } from '@/lib/format';
+import { formatWeightGrams, toConfirmedQuotePayload, type ReplayedOrderSummary } from '@/lib/shipping';
 
 interface RazorpayResponse {
   razorpay_payment_id: string;
@@ -37,6 +37,12 @@ export default function CheckoutClient({ checkoutEnabled = true }: { checkoutEna
   const [variants, setVariants] = useState<Record<string, CartVariantDetails>>({});
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const [shippingQuote, setShippingQuote] = useState<ShippingQuote | null>(null);
+  const [quoteLoading, setQuoteLoading] = useState(false);
+  const [quoteError, setQuoteError] = useState<string | null>(null);
+  const [quoteRefreshNonce, setQuoteRefreshNonce] = useState(0);
+  const quoteSeqRef = useRef(0);
+  const hasLoadedRef = useRef(false);
 
   const [isPending, startTransition] = useTransition();
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
@@ -44,6 +50,8 @@ export default function CheckoutClient({ checkoutEnabled = true }: { checkoutEna
   const [generalError, setGeneralError] = useState('');
   const [orderId, setOrderId] = useState<string | null>(null);
   const [paymentStatus, setPaymentStatus] = useState<'pending' | 'success' | 'failed' | 'reconciliation_required' | null>(null);
+  const [replayedOrderReview, setReplayedOrderReview] = useState<ReplayedOrderSummary | null>(null);
+  const [replayConfirmed, setReplayConfirmed] = useState(false);
 
   const [checkoutAttemptId, setCheckoutAttemptId] = useState<string>('');
 
@@ -63,21 +71,45 @@ export default function CheckoutClient({ checkoutEnabled = true }: { checkoutEna
       const newId = crypto.randomUUID();
       sessionStorage.setItem('checkoutAttemptId', newId);
       setCheckoutAttemptId(newId);
+      setReplayedOrderReview(null);
+      setReplayConfirmed(false);
   };
 
   useEffect(() => {
-    async function loadVariants() {
-      if (!isHydrated) return;
+    if (!isHydrated) return;
+
+    const reqId = ++quoteSeqRef.current;
+
+    async function loadCheckoutData() {
+      await Promise.resolve();
+      if (reqId !== quoteSeqRef.current) return;
+
+      setReplayedOrderReview(null);
+      setReplayConfirmed(false);
+
       if (cartItems.length === 0) {
+        setShippingQuote(null);
+        setQuoteError(null);
+        setQuoteLoading(false);
         setLoading(false);
+        hasLoadedRef.current = true;
         return;
       }
 
-      setLoading(true);
+      if (!hasLoadedRef.current) {
+        setLoading(true);
+      }
+      setQuoteLoading(true);
+      setQuoteError(null);
       const ids = cartItems.map(item => item.variantId);
 
       try {
-        const { data, error } = await getCartVariants(ids);
+        const [{ data, error }, quoteRes] = await Promise.all([
+          getCartVariants(ids),
+          getShippingQuoteAction(cartItems),
+        ]);
+        if (reqId !== quoteSeqRef.current) return;
+
         if (error) {
           setFetchError(error);
         } else {
@@ -87,16 +119,29 @@ export default function CheckoutClient({ checkoutEnabled = true }: { checkoutEna
           });
           setVariants(variantMap);
         }
+
+        if (quoteRes.error || !quoteRes.data) {
+          setShippingQuote(null);
+          setQuoteError(quoteRes.error || 'Shipping calculation is currently unavailable.');
+        } else {
+          setShippingQuote(quoteRes.data);
+          setQuoteError(null);
+        }
       } catch (err: unknown) {
+        if (reqId !== quoteSeqRef.current) return;
         console.error(err);
         setFetchError('Failed to load cart products.');
       } finally {
-        setLoading(false);
+        if (reqId === quoteSeqRef.current) {
+          hasLoadedRef.current = true;
+          setLoading(false);
+          setQuoteLoading(false);
+        }
       }
     }
 
-    loadVariants();
-  }, [cartItems, isHydrated]);
+    loadCheckoutData();
+  }, [cartItems, isHydrated, quoteRefreshNonce]);
 
   if (!isHydrated) {
     return <div style={{ padding: '2rem', textAlign: 'center' }}>Loading...</div>;
@@ -167,8 +212,21 @@ export default function CheckoutClient({ checkoutEnabled = true }: { checkoutEna
       }
       if (result.error) {
         setGeneralError(result.error);
+        if (
+          'replayConfirmationRequired' in result &&
+          result.replayConfirmationRequired &&
+          'replayedOrder' in result &&
+          result.replayedOrder
+        ) {
+          setReplayedOrderReview(result.replayedOrder);
+          setReplayConfirmed(false);
+          return;
+        }
         if ('clearAttempt' in result && result.clearAttempt) {
             refreshCheckoutAttempt();
+        }
+        if ('quoteChanged' in result && result.quoteChanged) {
+            setQuoteRefreshNonce((n) => n + 1);
         }
         return;
       }
@@ -244,13 +302,8 @@ export default function CheckoutClient({ checkoutEnabled = true }: { checkoutEna
     });
   };
 
-  const displaySubtotal = cartItems.reduce((total, item) => {
-    const variant = variants[item.variantId];
-    if (variant && variant.productActive && variant.variantActive) {
-      return total + variant.price * item.quantity;
-    }
-    return total;
-  }, 0);
+  const confirmedQuotePayload = toConfirmedQuotePayload(shippingQuote);
+  const confirmedQuoteJson = confirmedQuotePayload ? JSON.stringify(confirmedQuotePayload) : '';
 
   return (
     <>
@@ -268,6 +321,21 @@ export default function CheckoutClient({ checkoutEnabled = true }: { checkoutEna
             )}
 
             <input type="hidden" name="checkoutAttemptId" value={checkoutAttemptId} />
+            <input type="hidden" name="confirmedQuote" value={confirmedQuoteJson} />
+            <input
+              type="hidden"
+              name="acknowledgedReplayOrder"
+              value={
+                replayConfirmed && replayedOrderReview
+                  ? JSON.stringify({
+                      order_id: replayedOrderReview.orderId,
+                      subtotal_amount: replayedOrderReview.subtotalAmount,
+                      shipping_charge: replayedOrderReview.shippingCharge,
+                      total_amount: replayedOrderReview.totalAmount,
+                    })
+                  : ''
+              }
+            />
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.5rem' }}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
@@ -363,13 +431,23 @@ export default function CheckoutClient({ checkoutEnabled = true }: { checkoutEna
                        <div style={{ color: 'var(--color-text-muted)' }}>{attributeStrings.join(', ')}</div>
                     )}
                     <div style={{ color: 'var(--color-text-muted)' }}>
-                      Qty: {item.quantity} {variant.unitOfSale}s
+                      Qty: {item.quantity} {formatUnitLabel(variant.unitOfSale, item.quantity)}
                       {variant.piecesPerUnit > 1 && (
                         <span style={{ marginLeft: '0.5rem', fontSize: '0.75rem' }}>
                           ({item.quantity * variant.piecesPerUnit} {item.quantity * variant.piecesPerUnit > 1 ? 'pcs' : 'pc'})
                         </span>
                       )}
                     </div>
+                    {variant.hsnCode != null && variant.hsnCode !== '' && (
+                      <div style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>
+                        HSN: {variant.hsnCode}
+                      </div>
+                    )}
+                    {variant.gstRate != null && (
+                      <div style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>
+                        GST Rate: {variant.gstRate}%
+                      </div>
+                    )}
                   </div>
                   <div style={{ fontWeight: 500 }}>{formatCurrency(lineTotal)}</div>
                 </div>
@@ -379,27 +457,120 @@ export default function CheckoutClient({ checkoutEnabled = true }: { checkoutEna
 
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem', fontSize: '1rem', color: 'var(--color-text-muted)', borderTop: '1px solid var(--color-border)', paddingTop: '1rem' }}>
             <span>Subtotal</span>
-            <span>{formatCurrency(displaySubtotal)}</span>
+            <span>{shippingQuote?.subtotalAmount != null ? formatCurrency(shippingQuote.subtotalAmount) : 'Unavailable'}</span>
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '1rem', fontSize: '1rem', color: 'var(--color-text-muted)' }}>
-            <span>Shipping</span>
-            <span>{formatCurrency(SHIPPING_CHARGE)}</span>
+          {shippingQuote?.weightComplete && shippingQuote.totalWeightG != null && shippingQuote.totalWeightG > 0 && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem', fontSize: '0.875rem', color: 'var(--color-text-muted)' }}>
+              <span>Combined Weight</span>
+              <span>{formatWeightGrams(shippingQuote.totalWeightG)}</span>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.75rem', fontSize: '1rem', color: 'var(--color-text-muted)' }}>
+            <span>
+              Shipping
+              {shippingQuote?.shippingMode === 'weight_based' && shippingQuote.slabCount != null && (
+                <span style={{ display: 'block', fontSize: '0.75rem' }}>
+                  Weight-based ({shippingQuote.slabCount} {shippingQuote.slabCount === 1 ? 'slab' : 'slabs'})
+                </span>
+              )}
+            </span>
+            <span>
+              {quoteLoading
+                ? 'Calculating...'
+                : shippingQuote?.quoteAvailable && shippingQuote.shippingCharge != null
+                  ? formatCurrency(shippingQuote.shippingCharge)
+                  : 'Unavailable'}
+            </span>
           </div>
+
+          {!quoteLoading && (quoteError || (shippingQuote && !shippingQuote.quoteAvailable)) && (
+            <div style={{ backgroundColor: '#FEE2E2', color: '#B91C1C', padding: '0.75rem', borderRadius: '4px', marginBottom: '1rem', fontSize: '0.8125rem' }}>
+              <div>{quoteError || shippingQuote?.errorMessage || 'Shipping calculation is unavailable for this order.'}</div>
+              {shippingQuote?.missingWeightItems && shippingQuote.missingWeightItems.length > 0 && (
+                <div style={{ marginTop: '0.35rem' }}>
+                  Affected items: {shippingQuote.missingWeightItems.map((m) => m.sku ? `${m.productName} (${m.sku})` : m.productName).join(', ')}
+                </div>
+              )}
+            </div>
+          )}
 
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '1.5rem', fontSize: '1.125rem', fontWeight: 600, borderTop: '1px solid var(--color-border)', paddingTop: '0.5rem' }}>
             <span>Total</span>
-            <span>{formatCurrency(displaySubtotal + SHIPPING_CHARGE)}</span>
+            <span>
+              {quoteLoading
+                ? 'Calculating...'
+                : shippingQuote?.quoteAvailable && shippingQuote.totalAmount != null
+                  ? formatCurrency(shippingQuote.totalAmount)
+                  : 'Unavailable'}
+            </span>
           </div>
+
+          {replayedOrderReview && (
+            <div style={{ backgroundColor: '#FEF3C7', border: '1px solid #F59E0B', color: '#92400E', padding: '0.875rem', borderRadius: '4px', marginBottom: '1rem', fontSize: '0.8125rem' }}>
+              <div style={{ fontWeight: 600, marginBottom: '0.4rem' }}>
+                Existing Pending Order Review Required
+              </div>
+              <p style={{ margin: '0 0 0.5rem 0' }}>
+                Your current checkout session already has a pending order (<code>{replayedOrderReview.orderId.slice(0, 8)}...</code>) with the stored amounts below. Confirming will resume payment for that existing order without creating a duplicate order.
+              </p>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.2rem' }}>
+                <span>Stored Subtotal</span>
+                <strong>{formatCurrency(replayedOrderReview.subtotalAmount)}</strong>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.2rem' }}>
+                <span>Stored Shipping</span>
+                <strong>{formatCurrency(replayedOrderReview.shippingCharge)}</strong>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.6rem', borderTop: '1px solid #F59E0B', paddingTop: '0.25rem' }}>
+                <span>Existing Order Total</span>
+                <strong>{formatCurrency(replayedOrderReview.totalAmount)}</strong>
+              </div>
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '0.5rem', cursor: 'pointer', fontWeight: 500 }}>
+                <input
+                  type="checkbox"
+                  checked={replayConfirmed}
+                  onChange={(e) => setReplayConfirmed(e.target.checked)}
+                  style={{ marginTop: '0.15rem' }}
+                />
+                <span>
+                  I have reviewed the existing order total ({formatCurrency(replayedOrderReview.totalAmount)}) and want to proceed with payment.
+                </span>
+              </label>
+            </div>
+          )}
 
           <button
             form="checkout-form"
             type="submit"
             className="btn btn-primary"
             style={{ width: '100%', padding: '0.75rem', fontSize: '1rem' }}
-            disabled={!checkoutEnabled || isPending || paymentStatus === 'pending'}
+            disabled={
+              !checkoutEnabled ||
+              isPending ||
+              paymentStatus === 'pending' ||
+              quoteLoading ||
+              !confirmedQuotePayload ||
+              !shippingQuote?.quoteAvailable ||
+              (replayedOrderReview !== null && !replayConfirmed)
+            }
           >
-            {!checkoutEnabled ? 'Checkout Disabled' : isPending ? 'Preparing Payment...' : paymentStatus === 'pending' ? 'Verifying...' : 'Pay with Razorpay'}
+            {!checkoutEnabled
+              ? 'Checkout Disabled'
+              : quoteLoading
+                ? 'Calculating Shipping...'
+                : !shippingQuote?.quoteAvailable || !confirmedQuotePayload
+                  ? 'Shipping Unavailable'
+                  : replayedOrderReview !== null && !replayConfirmed
+                    ? 'Confirm Existing Order Amount to Pay'
+                    : isPending
+                      ? 'Preparing Payment...'
+                      : paymentStatus === 'pending'
+                        ? 'Verifying...'
+                        : replayedOrderReview !== null && replayConfirmed
+                          ? `Pay Existing Order (${formatCurrency(replayedOrderReview.totalAmount)})`
+                          : 'Pay with Razorpay'}
           </button>
         </div>
 

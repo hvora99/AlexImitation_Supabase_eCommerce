@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { Product } from '@/types/product';
 import { CATEGORIES } from '@/config/categories';
 import { useCart } from '@/context/CartContext';
-import { formatCurrency } from '@/lib/format';
+import { formatCurrency, formatUnitLabel } from '@/lib/format';
 
 interface ProductCardProps {
   product: Product;
@@ -62,7 +62,7 @@ export default function ProductCard({ product }: ProductCardProps) {
           )}
         </div>
         <div style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)', marginTop: '0.25rem' }}>
-          {defaultVariant?.pieces_per_unit && defaultVariant.pieces_per_unit > 1 ? `${defaultVariant.pieces_per_unit} pcs / ${unit} • ` : ''}MOQ: {moq} {unit}{moq > 1 ? 's' : ''}
+          {defaultVariant?.pieces_per_unit && defaultVariant.pieces_per_unit > 1 ? `${defaultVariant.pieces_per_unit} pcs / ${unit} • ` : ''}MOQ: {moq} {formatUnitLabel(unit, moq)}
         </div>
         {isVariable ? (
           <Link

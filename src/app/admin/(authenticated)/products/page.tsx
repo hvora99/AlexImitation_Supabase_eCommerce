@@ -24,6 +24,7 @@ export default async function AdminProductsPage() {
       product_type,
       description,
       is_active,
+      archived_at,
       category_id,
       brand,
       material,
@@ -78,6 +79,28 @@ export default async function AdminProductsPage() {
     }
     const costsMap = new Map((costsData || []).map(c => [c.variant_id, c.cost_price]));
 
+    const productIds = (productsData || []).map((p: Record<string, unknown>) => String(p.id));
+    const eligibilityMap = new Map<string, Product['deletionEligibility']>();
+    if (productIds.length > 0) {
+      const { data: eligibilityData, error: eligibilityError } = await supabase.rpc('get_products_deletion_eligibility', {
+        p_product_ids: productIds,
+      });
+      if (!eligibilityError && Array.isArray(eligibilityData)) {
+        for (const item of eligibilityData as Array<Record<string, unknown>>) {
+          if (item && item.product_id) {
+            eligibilityMap.set(String(item.product_id), {
+              eligible: Boolean(item.eligible),
+              reasons: Array.isArray(item.reasons) ? item.reasons.map(String) : [],
+              has_stock: Boolean(item.has_stock),
+              has_inventory_movements: Boolean(item.has_inventory_movements),
+              has_inventory_reservations: Boolean(item.has_inventory_reservations),
+              has_order_history: Boolean(item.has_order_history),
+            });
+          }
+        }
+      }
+    }
+
     const products = (productsData || []).map((p: Record<string, unknown>) => {
     const rawVariants = (p.product_variants as Record<string, unknown>[]) || [];
     const defaultVariant = rawVariants.find(v => Boolean(v.is_default)) || rawVariants.sort((a, b) => String(a.id).localeCompare(String(b.id)))[0];
@@ -92,6 +115,8 @@ export default async function AdminProductsPage() {
       sku: String(p.sku),
       description: p.description ? String(p.description) : null,
       is_active: Boolean(p.is_active),
+      archived_at: p.archived_at ? String(p.archived_at) : null,
+      deletionEligibility: eligibilityMap.get(String(p.id)),
       category_id: p.category_id ? String(p.category_id) : null,
       categories: Array.isArray(p.categories) ? p.categories[0] : (p.categories || null),
       featuredImage,

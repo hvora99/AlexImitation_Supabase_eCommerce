@@ -14,6 +14,7 @@ export default function AdminSidebar() {
     { name: 'Products', href: '/admin/products', icon: 'M20 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z' },
     { name: 'Categories', href: '/admin/categories', icon: 'M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z' },
     { name: 'Orders', href: '/admin/orders', icon: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6' },
+    { name: 'Shipping Settings', href: '/admin/shipping', icon: 'M1 3h15v13H1z M16 8h4l3 3v5h-7V8z M5.5 18.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z M18.5 18.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z' },
     { name: 'Inventory', href: '/admin/products', icon: 'M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z' },
     { name: 'Shipments', href: '/admin/orders?status=processing_packed', icon: 'M5 13l4 4L19 7' },
     { name: 'Returns & Refunds', href: '/admin/orders?status=return_requested', icon: 'M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8 M3 3v5h5' },
@@ -74,6 +75,8 @@ export default function AdminSidebar() {
               isActive = pathname?.startsWith('/admin/categories');
             } else if (link.name === 'Orders') {
               isActive = pathname?.startsWith('/admin/orders');
+            } else if (link.name === 'Shipping Settings') {
+              isActive = pathname?.startsWith('/admin/shipping');
             }
 
             // For Inventory, Shipments, Returns, we won't strictly highlight them if they share paths,

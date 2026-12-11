@@ -1,10 +1,45 @@
 'use client';
 
-import { useState, useTransition, useRef } from 'react';
+import { useState, useTransition, useRef, useEffect } from 'react';
 import Link from 'next/link';
-import { saveProduct, getProductImages } from './actions';
+import { useRouter } from 'next/navigation';
+import {
+  saveProduct,
+  uploadProductImageAction,
+  attachProductImagesAction,
+  reconcileCreatedProductAction,
+  getProductImages,
+  archiveProductAction,
+  restoreProductAction,
+  permanentlyDeleteProductAction,
+} from './actions';
 import { isEqualAttributes, getCanonicalAttributes } from '@/utils/attributes';
 import { generateSlug } from '@/utils/slug';
+import {
+  MAX_PRODUCT_IMAGES,
+  MAX_PRODUCT_IMAGE_BYTES,
+  computeContentHashHex,
+  validateAndPartitionImageSelections,
+  setPrimaryManagedImage,
+  moveManagedImage,
+  removeManagedImage,
+  runControlledImageUploads,
+  reconcileImagesWithPersistedState,
+  orchestrateProductSaveAndImages,
+  type ExpectedProductImageSnapshotEntry,
+  type HydratedSavedProductState,
+  type ImageUploadStatus,
+  type PersistedProductImageRecord,
+} from '@/lib/product-images';
+
+export type DeletionEligibility = {
+  eligible: boolean;
+  reasons: string[];
+  has_stock?: boolean;
+  has_inventory_movements?: boolean;
+  has_inventory_reservations?: boolean;
+  has_order_history?: boolean;
+};
 
 export type Category = {
   id: string;
@@ -52,6 +87,8 @@ export type Product = {
   cost_price: number | null;
   stock_quantity: number;
   is_active: boolean;
+  archived_at: string | null;
+  deletionEligibility?: DeletionEligibility;
   category_id: string | null;
   categories: Category | null;
   variants: Variant[];
@@ -63,11 +100,17 @@ export type Product = {
 };
 
 type ImageState = {
+  clientId: string;
   isExisting: boolean;
   file?: File;
+  fileName: string;
   preview: string;
   id?: string;
   path?: string;
+  uploadStatus: ImageUploadStatus;
+  errorMessage?: string;
+  selectionKey?: string;
+  contentHash?: string;
 };
 
 type AttributeDef = {
@@ -192,19 +235,233 @@ export default function ProductsClient({
     }
   };
 
-  // Images
+  // Images & Atomic Recovery State
   const [images, setImages] = useState<ImageState[]>([]);
-  const [primaryIndex, setPrimaryIndex] = useState(0);
   const [deletedImageIds, setDeletedImageIds] = useState<string[]>([]);
+  const [expectedImageSnapshot, setExpectedImageSnapshot] = useState<ExpectedProductImageSnapshotEntry[]>([]);
+  const [imageOnlyRecovery, setImageOnlyRecovery] = useState<{
+    stage: string;
+    message: string;
+    isStaleEdit?: boolean;
+  } | null>(null);
+  const [ambiguousCreate, setAmbiguousCreate] = useState<{
+    requestId: string;
+    startedAtIso: string;
+    excludedProductIds: string[];
+    name: string;
+    baseSlug: string;
+    productType: 'simple' | 'variable';
+    categoryId: string | null;
+    brand: string | null;
+    material: string | null;
+    price: number | null;
+    variantCount: number;
+    message: string;
+  } | null>(null);
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
+  const [isDragOverDropzone, setIsDragOverDropzone] = useState(false);
+  const [imageValidationErrors, setImageValidationErrors] = useState<string[]>([]);
+  const [isUploadingImages, setIsUploadingImages] = useState(false);
+  const [isSubmittingSave, setIsSubmittingSave] = useState(false);
 
+  const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const createdObjectUrlsRef = useRef<Set<string>>(new Set());
+  const createAttemptRef = useRef<{
+    requestId: string;
+    startedAtIso: string;
+    excludedProductIds: string[];
+  } | null>(null);
+  const isSubmittingRef = useRef(false);
   const [isPending, startTransition] = useTransition();
+  const [mutatingProductId, setMutatingProductId] = useState<string | null>(null);
+  const [listFeedback, setListFeedback] = useState<{ type: 'success' | 'warning' | 'error'; message: string } | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{ mode: 'archive' | 'delete'; product: Product } | null>(null);
+
+  const isMutating = isPending || mutatingProductId !== null;
+  const isSaveBusy = isPending || isUploadingImages || isSubmittingSave;
+
+  const trackObjectUrl = (url: string) => {
+    createdObjectUrlsRef.current.add(url);
+    return url;
+  };
+
+  const revokeObjectUrl = (url: string) => {
+    if (createdObjectUrlsRef.current.has(url)) {
+      URL.revokeObjectURL(url);
+      createdObjectUrlsRef.current.delete(url);
+    }
+  };
+
+  const revokeAllObjectUrls = () => {
+    createdObjectUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    createdObjectUrlsRef.current.clear();
+  };
+
+  const toExistingImageState = (record: PersistedProductImageRecord): ImageState => ({
+    clientId: record.id,
+    isExisting: true,
+    fileName: record.path.split('/').pop() || 'Saved image',
+    preview: record.signedUrl,
+    id: record.id,
+    path: record.path,
+    uploadStatus: 'existing',
+  });
+
+  const applyHydratedProductState = (hydrated: HydratedSavedProductState) => {
+    setSlug(hydrated.slug);
+    const persistedDefault =
+      hydrated.variants.find((v) => v.is_default) ||
+      hydrated.variants.find((v) => v.id === hydrated.variantId) ||
+      hydrated.variants[0];
+
+    if (productType === 'simple') {
+      const persistedStock =
+        persistedDefault?.stock_quantity ?? (parseInt(stockQuantityInput, 10) || 0);
+      setStockQuantityInput(persistedStock.toString());
+      setStockReason('');
+    } else if (hydrated.variants.length > 0) {
+      const remainingDb = [...hydrated.variants];
+      setVariants((prev) =>
+        prev.map((v) => {
+          const idxById = v.id ? remainingDb.findIndex((dbV) => dbV.id === v.id) : -1;
+          const idx =
+            idxById >= 0
+              ? idxById
+              : remainingDb.findIndex((dbV) => isEqualAttributes(dbV.attributes, v.attributes));
+          if (idx < 0) return v;
+          const [matched] = remainingDb.splice(idx, 1);
+          return {
+            ...v,
+            id: matched.id,
+            _tempId: matched.id,
+            sku: matched.sku,
+            stockQuantity: matched.stock_quantity.toString(),
+            expectedStock: matched.stock_quantity,
+            stockReason: '',
+          };
+        })
+      );
+    }
+
+    setEditingProduct((prev) => ({
+      ...(prev || ({} as Product)),
+      id: hydrated.productId,
+      product_type: productType,
+      variantId: hydrated.variantId,
+      name: name || prev?.name || '',
+      slug: hydrated.slug,
+      sku: hydrated.sku || prev?.sku || '',
+      price:
+        productType === 'simple'
+          ? parseFloat(priceInput) || prev?.price || 0
+          : prev?.price || 0,
+      stock_quantity:
+        persistedDefault?.stock_quantity ??
+        (productType === 'simple' ? parseInt(stockQuantityInput, 10) || 0 : prev?.stock_quantity || 0),
+      variants:
+        prev?.variants && prev.variants.length > 0
+          ? prev.variants
+          : hydrated.variants.map((v) => ({
+              id: v.id,
+              sku: v.sku,
+              price: parseFloat(priceInput) || 0,
+              compare_at_price: null,
+              mrp: null,
+              hsn_code: null,
+              gst_rate: null,
+              cost_price: null,
+              stock_quantity: v.stock_quantity,
+              is_default: v.is_default,
+              is_active: v.is_active,
+              attributes: v.attributes,
+              is_fragile: false,
+              moq: 1,
+              quantity_increment: 1,
+              unit_of_sale: 'piece',
+              pieces_per_unit: 1,
+              price_tiers: [],
+            })),
+    }));
+    setView('edit');
+  };
+
+  useEffect(() => {
+    const trackedUrls = createdObjectUrlsRef.current;
+    return () => {
+      trackedUrls.forEach((url) => URL.revokeObjectURL(url));
+      trackedUrls.clear();
+    };
+  }, []);
 
   const handleNameChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const newName = e.target.value;
     setName(newName);
     setSlug(generateSlug(newName));
+  };
+
+  const handleArchiveConfirm = () => {
+    if (!confirmDialog || confirmDialog.mode !== 'archive' || isMutating) return;
+    const target = confirmDialog.product;
+    setMutatingProductId(target.id);
+    setListFeedback(null);
+    startTransition(async () => {
+      try {
+        const res = await archiveProductAction(target.id);
+        if (res?.error) {
+          setListFeedback({ type: 'error', message: res.error });
+        } else {
+          setListFeedback({ type: 'success', message: `"${target.name}" was archived. All SKUs, stock, history, and images were preserved.` });
+          router.refresh();
+        }
+      } finally {
+        setMutatingProductId(null);
+        setConfirmDialog(null);
+      }
+    });
+  };
+
+  const handleRestore = (target: Product) => {
+    if (isMutating) return;
+    setMutatingProductId(target.id);
+    setListFeedback(null);
+    startTransition(async () => {
+      try {
+        const res = await restoreProductAction(target.id);
+        if (res?.error) {
+          setListFeedback({ type: 'error', message: res.error });
+        } else {
+          setListFeedback({ type: 'success', message: `"${target.name}" was restored as Draft (inactive). Review and activate it when ready.` });
+          router.refresh();
+        }
+      } finally {
+        setMutatingProductId(null);
+      }
+    });
+  };
+
+  const handlePermanentDeleteConfirm = () => {
+    if (!confirmDialog || confirmDialog.mode !== 'delete' || isMutating) return;
+    const target = confirmDialog.product;
+    setMutatingProductId(target.id);
+    setListFeedback(null);
+    startTransition(async () => {
+      try {
+        const res = await permanentlyDeleteProductAction(target.id);
+        if (res?.error) {
+          setListFeedback({ type: 'error', message: res.error });
+        } else if (res?.warning) {
+          setListFeedback({ type: 'warning', message: res.warning });
+          router.refresh();
+        } else {
+          setListFeedback({ type: 'success', message: `"${target.name}" was permanently deleted.` });
+          router.refresh();
+        }
+      } finally {
+        setMutatingProductId(null);
+        setConfirmDialog(null);
+      }
+    });
   };
 
   const filteredProducts = initialProducts.filter(p => {
@@ -215,7 +472,11 @@ export default function ProductsClient({
     );
     const matchesCat = !filterCategory || p.category_id === filterCategory;
     const matchesType = !filterType || p.product_type === filterType;
-    const matchesStatus = !filterStatus || (filterStatus === 'active' ? p.is_active : !p.is_active);
+    const isArchived = Boolean(p.archived_at);
+    const matchesStatus =
+      filterStatus === 'archived'
+        ? isArchived
+        : !isArchived && (!filterStatus || (filterStatus === 'active' ? p.is_active : !p.is_active));
 
     return matchesSearch && matchesCat && matchesType && matchesStatus;
   });
@@ -230,10 +491,14 @@ export default function ProductsClient({
   }
 
   const handleEdit = async (product: Product) => {
-    images.forEach(img => !img.isExisting && URL.revokeObjectURL(img.preview));
+    revokeAllObjectUrls();
     setImages([]);
-    setPrimaryIndex(0);
     setDeletedImageIds([]);
+    setExpectedImageSnapshot([]);
+    setImageOnlyRecovery(null);
+    setAmbiguousCreate(null);
+    createAttemptRef.current = null;
+    setImageValidationErrors([]);
     setEditingProduct(product);
     setName(product.name);
     setSlug(product.slug);
@@ -318,20 +583,20 @@ export default function ProductsClient({
 
     const res = await getProductImages(product.id);
     if (res.images && res.images.length > 0) {
-      setImages(res.images.map(img => ({
-        isExisting: true,
-        preview: img.signedUrl,
-        id: img.id,
-        path: img.path
-      })));
+      setImages(res.images.map(toExistingImageState));
+      setExpectedImageSnapshot(res.expectedImages);
     }
   };
 
   const handleAdd = () => {
-    images.forEach(img => !img.isExisting && URL.revokeObjectURL(img.preview));
+    revokeAllObjectUrls();
     setImages([]);
-    setPrimaryIndex(0);
     setDeletedImageIds([]);
+    setExpectedImageSnapshot([]);
+    setImageOnlyRecovery(null);
+    setAmbiguousCreate(null);
+    createAttemptRef.current = null;
+    setImageValidationErrors([]);
     setEditingProduct(null);
     setName('');
     setSlug('');
@@ -364,10 +629,15 @@ export default function ProductsClient({
   };
 
   const handleCancel = () => {
-    images.forEach(img => !img.isExisting && URL.revokeObjectURL(img.preview));
+    if (isSaveBusy) return;
+    revokeAllObjectUrls();
     setImages([]);
-    setPrimaryIndex(0);
     setDeletedImageIds([]);
+    setExpectedImageSnapshot([]);
+    setImageOnlyRecovery(null);
+    setAmbiguousCreate(null);
+    createAttemptRef.current = null;
+    setImageValidationErrors([]);
     setView('list');
     setEditingProduct(null);
     setFormError('');
@@ -399,55 +669,284 @@ export default function ProductsClient({
     setVariants([]);
   };
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files) {
-      const newFiles = Array.from(e.target.files).map(file => ({
+  const processSelectedFiles = async (fileList: FileList | File[]) => {
+    const rawFiles = Array.from(fileList);
+    if (rawFiles.length === 0) return;
+
+    const candidates = await Promise.all(
+      rawFiles.map(async (file) => {
+        const headerBytes =
+          file.size > 0
+            ? new Uint8Array(await file.slice(0, 16).arrayBuffer())
+            : new Uint8Array(0);
+        const contentHash =
+          file.size > 0 && file.size <= MAX_PRODUCT_IMAGE_BYTES
+            ? await computeContentHashHex(new Uint8Array(await file.arrayBuffer()))
+            : undefined;
+        return {
+          name: file.name,
+          size: file.size,
+          lastModified: file.lastModified,
+          reportedMimeType: file.type,
+          headerBytes,
+          contentHash,
+          payload: file,
+        };
+      })
+    );
+
+    const { accepted, errors } = validateAndPartitionImageSelections({
+      existingCount: images.length,
+      existingSelectionKeys: images.map((img) => img.selectionKey).filter(Boolean) as string[],
+      existingContentHashes: images.map((img) => img.contentHash).filter(Boolean) as string[],
+      candidates,
+      maxImages: MAX_PRODUCT_IMAGES,
+    });
+
+    setImageValidationErrors(errors);
+
+    if (accepted.length > 0) {
+      const nextItems: ImageState[] = accepted.map((entry) => ({
+        clientId:
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `new-${Date.now()}-${Math.random().toString(36).slice(2)}`,
         isExisting: false,
-        file,
-        preview: URL.createObjectURL(file)
+        file: entry.payload,
+        fileName: entry.name,
+        preview: trackObjectUrl(URL.createObjectURL(entry.payload)),
+        uploadStatus: 'pending',
+        selectionKey: entry.selectionKey,
+        contentHash: entry.contentHash,
       }));
-      setImages(prev => [...prev, ...newFiles]);
+      setImages((prev) => [...prev, ...nextItems]);
     }
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = e.target.files ? Array.from(e.target.files) : [];
     if (fileInputRef.current) fileInputRef.current.value = '';
+    if (selected.length > 0) {
+      await processSelectedFiles(selected);
+    }
+  };
+
+  const handleDropzoneDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (draggedIndex !== null) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    if (!isDragOverDropzone) setIsDragOverDropzone(true);
+  };
+
+  const handleDropzoneDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (draggedIndex !== null) return;
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setIsDragOverDropzone(false);
+  };
+
+  const handleDropzoneDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    setIsDragOverDropzone(false);
+    if (draggedIndex !== null) return;
+    e.preventDefault();
+    if (isSaveBusy) return;
+    const files = e.dataTransfer.files;
+    if (files && files.length > 0) {
+      await processSelectedFiles(files);
+    }
   };
 
   const removeImage = (index: number) => {
-    setImages(prev => {
-      const newFiles = [...prev];
-      const img = newFiles[index];
-      if (img.isExisting && img.id) {
-        setDeletedImageIds(deleted => [...deleted, img.id!]);
-      } else {
-        URL.revokeObjectURL(img.preview);
-      }
-      newFiles.splice(index, 1);
-      return newFiles;
-    });
-    if (primaryIndex === index) {
-      setPrimaryIndex(0);
-    } else if (primaryIndex > index) {
-      setPrimaryIndex(prev => prev - 1);
+    if (isSaveBusy) return;
+    const target = images[index];
+    if (!target) return;
+    if (target.isExisting && target.id) {
+      setDeletedImageIds((deleted) =>
+        deleted.includes(target.id!) ? deleted : [...deleted, target.id!]
+      );
+    } else {
+      revokeObjectUrl(target.preview);
     }
+    setImages((prev) => removeManagedImage(prev, index).items);
+  };
+
+  const setPrimaryImageAt = (index: number) => {
+    if (isSaveBusy) return;
+    setImages((prev) => setPrimaryManagedImage(prev, index));
+  };
+
+  const moveImageBy = (index: number, delta: -1 | 1) => {
+    if (isSaveBusy) return;
+    setImages((prev) => moveManagedImage(prev, index, index + delta));
   };
 
   const handleDragStart = (e: React.DragEvent, index: number) => {
+    if (isSaveBusy) return;
     setDraggedIndex(index);
     e.dataTransfer.effectAllowed = 'move';
   };
-  const handleDragOver = (e: React.DragEvent) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; };
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+  };
   const handleDrop = (e: React.DragEvent, dropIndex: number) => {
     e.preventDefault();
-    if (draggedIndex === null || draggedIndex === dropIndex) return;
-    setImages(prev => {
-      const newImages = [...prev];
-      const [draggedItem] = newImages.splice(draggedIndex, 1);
-      newImages.splice(dropIndex, 0, draggedItem);
-      return newImages;
-    });
-    if (primaryIndex === draggedIndex) setPrimaryIndex(dropIndex);
-    else if (draggedIndex < primaryIndex && dropIndex >= primaryIndex) setPrimaryIndex(prev => prev - 1);
-    else if (draggedIndex > primaryIndex && dropIndex <= primaryIndex) setPrimaryIndex(prev => prev + 1);
+    if (draggedIndex === null || draggedIndex === dropIndex || isSaveBusy) {
+      setDraggedIndex(null);
+      return;
+    }
+    setImages((prev) => moveManagedImage(prev, draggedIndex, dropIndex));
     setDraggedIndex(null);
+  };
+
+  const uploadSingleManagedItem = async (
+    item: ImageState,
+    productId: string
+  ): Promise<{ success: true; path: string } | { success?: false; error: string }> => {
+    if (!item.file) {
+      return { error: `Missing file reference for "${item.fileName}". Remove and re-select it.` };
+    }
+    const fd = new FormData();
+    fd.append('file', item.file);
+    fd.append('productId', productId);
+    return await uploadProductImageAction(fd);
+  };
+
+  const handleRetryFailedUploads = async () => {
+    if (isSaveBusy) return;
+    if (!editingProduct?.id) {
+      setFormError('Save the product details first so images upload directly under its product ID.');
+      return;
+    }
+    setFormError('');
+    setIsUploadingImages(true);
+    try {
+      const result = await runControlledImageUploads({
+        items: images,
+        maxConcurrency: 2,
+        uploadItem: (item) => uploadSingleManagedItem(item, editingProduct.id),
+        onItemStateChange: (clientId, patch) => {
+          setImages((prev) =>
+            prev.map((img) =>
+              img.clientId === clientId
+                ? {
+                    ...img,
+                    uploadStatus: patch.uploadStatus,
+                    path: patch.path ?? img.path,
+                    errorMessage: patch.errorMessage,
+                  }
+                : img
+            )
+          );
+        },
+      });
+      if (!result.allSucceeded) {
+        setFormError('Some images still failed to upload. You can retry again or remove the failed image(s).');
+      }
+    } finally {
+      setIsUploadingImages(false);
+    }
+  };
+
+  const handleReloadLatestImages = async () => {
+    if (isSaveBusy || !editingProduct?.id) return;
+    setIsSubmittingSave(true);
+    setFormError('');
+    try {
+      const reloaded = await getProductImages(editingProduct.id);
+      if (reloaded.error || !reloaded.images) {
+        setFormError(reloaded.error || 'Could not reload latest saved images.');
+        return;
+      }
+      const reconciled = reconcileImagesWithPersistedState({
+        desiredImages: images,
+        deletedIds: deletedImageIds,
+        persistedImages: reloaded.images,
+        fromPersistedRecord: toExistingImageState,
+      });
+      setImages(reconciled.reconciledImages);
+      setDeletedImageIds(reconciled.nextDeletedIds);
+      setExpectedImageSnapshot(reconciled.nextExpectedSnapshot);
+      setImageOnlyRecovery((prev) =>
+        prev
+          ? {
+              ...prev,
+              isStaleEdit: false,
+              message:
+                'Reloaded the latest saved images. Review the updated gallery and click Retry Image Save Only.',
+            }
+          : null
+      );
+    } finally {
+      setIsSubmittingSave(false);
+    }
+  };
+
+  const handleVerifyAmbiguousCreate = async () => {
+    if (isSaveBusy || !ambiguousCreate) return;
+    setIsSubmittingSave(true);
+    setFormError('');
+    try {
+      const res = await reconcileCreatedProductAction({
+        creationRequestId: ambiguousCreate.requestId,
+        name: ambiguousCreate.name,
+        baseSlug: ambiguousCreate.baseSlug,
+        productType: ambiguousCreate.productType,
+        categoryId: ambiguousCreate.categoryId,
+        brand: ambiguousCreate.brand,
+        material: ambiguousCreate.material,
+        price: ambiguousCreate.price,
+        variantCount: ambiguousCreate.variantCount,
+        excludedProductIds: ambiguousCreate.excludedProductIds,
+        attemptStartedAtIso: ambiguousCreate.startedAtIso,
+      });
+      if ('error' in res && res.error && (!('status' in res) || res.status !== 'definitely_not_created')) {
+        setFormError(res.error);
+        return;
+      }
+      if ('status' in res && res.status === 'found' && res.productId) {
+        const hydrated: HydratedSavedProductState = {
+          productId: res.productId,
+          variantId: res.variantId || '',
+          slug: res.slug || ambiguousCreate.baseSlug,
+          sku: res.sku || '',
+          variants: res.variants || [],
+        };
+        applyHydratedProductState(hydrated);
+        const persistedImages = (res.images || []) as PersistedProductImageRecord[];
+        const reconciled = reconcileImagesWithPersistedState({
+          desiredImages: images,
+          deletedIds: deletedImageIds,
+          persistedImages,
+          fromPersistedRecord: toExistingImageState,
+        });
+        setImages(reconciled.reconciledImages);
+        setDeletedImageIds(reconciled.nextDeletedIds);
+        setExpectedImageSnapshot(res.expectedImages || reconciled.nextExpectedSnapshot);
+        createAttemptRef.current = null;
+        setAmbiguousCreate(null);
+        setImageOnlyRecovery({
+          stage: 'attach_failed',
+          message: `Verified that "${ambiguousCreate.name}" (${hydrated.sku}) was saved. Retry Image Save Only to upload and attach any remaining images without creating a duplicate product.`,
+        });
+        return;
+      }
+      if ('status' in res && res.status === 'definitely_not_created') {
+        createAttemptRef.current = null;
+        setAmbiguousCreate(null);
+        setFormError(
+          res.message ||
+            'Verified: no product was saved on the server. You can safely submit again.'
+        );
+        return;
+      }
+      const lockedMessage =
+        ('message' in res && res.message) ||
+        'Creation outcome remains uncertain while an earlier request may still be in flight. Creation remains locked — wait a moment and click Verify Saved Product again, or return to the Products List.';
+      setAmbiguousCreate((prev) => (prev ? { ...prev, message: lockedMessage } : prev));
+      setFormError(lockedMessage);
+    } finally {
+      setIsSubmittingSave(false);
+    }
   };
 
   // Variable Helpers
@@ -653,137 +1152,306 @@ export default function ProductsClient({
     setVariants(newVars);
   };
 
-  const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    setFormError('');
-    const formData = new FormData(e.currentTarget);
-
-    const imageOrders = images.map((img, index) => ({
-      isNew: !img.isExisting,
-      id: img.id,
-      index
-    }));
-    images.forEach(img => {
-      if (!img.isExisting && img.file) formData.append('images', img.file);
-    });
-
-    formData.append('primaryImageIndex', primaryIndex.toString());
-    formData.append('deletedImages', JSON.stringify(deletedImageIds));
-    formData.append('imageOrders', JSON.stringify(imageOrders));
-    formData.append('productType', productType);
-
-    formData.append('brand', brand);
-    formData.append('material', material);
-    formData.append('countryOfOrigin', countryOfOrigin);
-    formData.append('manufacturerInfo', manufacturerInfo);
-
-    if (productType === 'simple') {
-      if (!isValidPositiveFloat(priceInput) || !isValidNonNegativeInt(stockQuantityInput) || !isValidPositiveInt(moqInput) || !isValidPositiveInt(quantityIncrementInput) || !isValidPositiveInt(piecesPerUnitInput)) {
-        setFormError('Please ensure all required numeric fields contain valid numbers.');
-        return;
-      }
-      formData.append('price', priceInput);
-      formData.append('compareAtPrice', compareAtPriceInput);
-      formData.append('mrp', mrpInput);
-      formData.append('hsnCode', hsnCodeInput);
-      formData.append('gstRate', gstRateInput);
-      formData.append('costPrice', costPriceInput);
-      formData.append('stockQuantity', stockQuantityInput);
-      if (stockReason) formData.append('stockReason', stockReason);
-      formData.append('weight_g', weightInput);
-      formData.append('length_cm', lengthInput);
-      formData.append('width_cm', widthInput);
-      formData.append('height_cm', heightInput);
-      if (isFragileInput) formData.append('isFragile', 'on');
-      formData.append('moq', moqInput);
-      formData.append('quantityIncrement', quantityIncrementInput);
-      formData.append('unitOfSale', unitOfSaleInput);
-      formData.append('piecesPerUnit', piecesPerUnitInput);
-      formData.append('priceTiers', JSON.stringify(priceTiersInput));
-    } else {
-      if (editingProduct && editingProduct.product_type === 'simple') {
-        const hasMapped = variants.some(v => v.id === editingProduct.variantId);
-        if (!hasMapped) {
-          setFormError("Map the original variant to a combination before converting to variable.");
-          return;
-        }
-      }
-
-      for (const v of variants) {
-        if (!isValidPositiveFloat(v.price) || !isValidNonNegativeInt(v.stockQuantity) || !isValidPositiveInt(v.moq) || !isValidPositiveInt(v.quantityIncrement) || !isValidPositiveInt(v.piecesPerUnit)) {
-          setFormError('Please ensure all required numeric fields contain valid numbers across all variants.');
-          return;
-        }
-      }
-      const seen = new Set();
-      const invalidIds = new Set<string>();
-      for (const v of variants) {
-        if (v.isActive) {
-          const key = getCanonicalAttributes(v.attributes);
-          if (key === null) {
-            invalidIds.add(v.id || v._tempId!);
-            setFormError('Variant attributes cannot be blank or contain duplicate normalized names.');
-          } else if (seen.has(key)) {
-            invalidIds.add(v.id || v._tempId!);
-            setFormError('Duplicate active variant combinations are not allowed.');
-          } else {
-            seen.add(key);
-          }
-        }
-      }
-
-      if (invalidIds.size > 0) {
-        setExpandedVariantIds(prev => new Set([...prev, ...invalidIds]));
-        return;
-      }
-      formData.append('variants', JSON.stringify(variants.map(v => ({
-        ...v,
-        target_stock: v.stockQuantity ? parseInt(v.stockQuantity, 10) : 0,
-        expected_stock: v.expectedStock,
-        stock_reason: v.stockReason,
-        compare_at_price: v.compareAtPrice ? parseFloat(v.compareAtPrice) : null,
-          mrp: v.mrp ? parseFloat(v.mrp) : null,
-          hsn_code: v.hsnCode ? v.hsnCode : null,
-          gst_rate: v.gstRate ? parseFloat(v.gstRate) : null,
-          cost_price: v.costPrice ? parseFloat(v.costPrice) : null,
-        price: parseFloat(v.price),
-        is_default: v.isDefault,
-        is_active: v.isActive,
-        weight_g: v.weight_g ? parseFloat(v.weight_g) : null,
-        length_cm: v.length_cm ? parseFloat(v.length_cm) : null,
-        width_cm: v.width_cm ? parseFloat(v.width_cm) : null,
-        height_cm: v.height_cm ? parseFloat(v.height_cm) : null,
-        is_fragile: v.isFragile,
-        moq: v.moq ? parseInt(v.moq, 10) : 1,
-        quantity_increment: v.quantityIncrement ? parseInt(v.quantityIncrement, 10) : 1,
-        unit_of_sale: v.unitOfSale || 'piece',
-        pieces_per_unit: v.piecesPerUnit ? parseInt(v.piecesPerUnit, 10) : 1,
-        price_tiers: v.priceTiers.map(t => ({
-          min_quantity: parseInt(t.minQuantity, 10),
-          unit_price: parseFloat(t.unitPrice)
-        }))
-      }))));
+    if (isSubmittingRef.current || isSaveBusy) return;
+    if (ambiguousCreate) {
+      setFormError(ambiguousCreate.message);
+      return;
     }
 
-    startTransition(async () => {
-      const result = await saveProduct(formData);
-      if (result?.error) {
-        setFormError(result.error);
-        if (result.productId && (productType === 'simple' ? result.variantId : true)) {
-          setEditingProduct((prev) => ({
-            ...(prev || {}),
-            id: result.productId,
-            variantId: result.variantId || '',
-            slug: slug,
-            stock_quantity: parseInt(stockQuantityInput, 10)
-          } as Product));
-          setView('edit');
+    isSubmittingRef.current = true;
+    setIsSubmittingSave(true);
+    setFormError('');
+
+    const formData = new FormData(e.currentTarget);
+
+    try {
+      const existingHydrated: HydratedSavedProductState | null = editingProduct?.id
+        ? {
+            productId: editingProduct.id,
+            variantId: editingProduct.variantId || '',
+            slug: editingProduct.slug || slug,
+            sku: editingProduct.sku || '',
+            variants: (editingProduct.variants || []).map((v) => ({
+              id: v.id,
+              sku: v.sku,
+              attributes: v.attributes,
+              stock_quantity: v.stock_quantity,
+              is_default: v.is_default,
+              is_active: v.is_active,
+            })),
+          }
+        : null;
+
+      const isImageRetryMode = Boolean(imageOnlyRecovery && existingHydrated);
+
+      if (!isImageRetryMode) {
+        if (!name.trim()) {
+          setFormError('Product name is required.');
+          return;
         }
-      } else if (result?.success) {
+        if (images.length > MAX_PRODUCT_IMAGES) {
+          setFormError(`A product can have at most ${MAX_PRODUCT_IMAGES} images.`);
+          return;
+        }
+
+        formData.append('productType', productType);
+        formData.append('skipImageSync', 'true');
+        formData.append('brand', brand);
+        formData.append('material', material);
+        formData.append('countryOfOrigin', countryOfOrigin);
+        formData.append('manufacturerInfo', manufacturerInfo);
+
+        if (productType === 'simple') {
+          if (!isValidPositiveFloat(priceInput) || !isValidNonNegativeInt(stockQuantityInput) || !isValidPositiveInt(moqInput) || !isValidPositiveInt(quantityIncrementInput) || !isValidPositiveInt(piecesPerUnitInput)) {
+            setFormError('Please ensure all required numeric fields contain valid numbers.');
+            return;
+          }
+          if (editingProduct?.id && editingProduct.stock_quantity.toString() !== stockQuantityInput && !stockReason.trim()) {
+            setFormError('A reason for stock adjustment is required when stock quantity changes.');
+            return;
+          }
+          formData.append('price', priceInput);
+          formData.append('compareAtPrice', compareAtPriceInput);
+          formData.append('mrp', mrpInput);
+          formData.append('hsnCode', hsnCodeInput);
+          formData.append('gstRate', gstRateInput);
+          formData.append('costPrice', costPriceInput);
+          formData.append('stockQuantity', stockQuantityInput);
+          if (stockReason) formData.append('stockReason', stockReason);
+          formData.append('weight_g', weightInput);
+          formData.append('length_cm', lengthInput);
+          formData.append('width_cm', widthInput);
+          formData.append('height_cm', heightInput);
+          if (isFragileInput) formData.append('isFragile', 'on');
+          formData.append('moq', moqInput);
+          formData.append('quantityIncrement', quantityIncrementInput);
+          formData.append('unitOfSale', unitOfSaleInput);
+          formData.append('piecesPerUnit', piecesPerUnitInput);
+          formData.append('priceTiers', JSON.stringify(priceTiersInput));
+        } else {
+          if (variants.length === 0) {
+            setFormError('At least one variant must be defined for a variable product.');
+            return;
+          }
+          if (variants.filter((v) => v.isDefault).length !== 1) {
+            setFormError('Exactly one variant must be selected as default.');
+            return;
+          }
+          if (editingProduct && editingProduct.product_type === 'simple') {
+            const hasMapped = variants.some(v => v.id === editingProduct.variantId);
+            if (!hasMapped) {
+              setFormError("Map the original variant to a combination before converting to variable.");
+              return;
+            }
+          }
+
+          for (const v of variants) {
+            if (!isValidPositiveFloat(v.price) || !isValidNonNegativeInt(v.stockQuantity) || !isValidPositiveInt(v.moq) || !isValidPositiveInt(v.quantityIncrement) || !isValidPositiveInt(v.piecesPerUnit)) {
+              setFormError('Please ensure all required numeric fields contain valid numbers across all variants.');
+              return;
+            }
+            if (v.id && v.expectedStock !== undefined && v.expectedStock.toString() !== v.stockQuantity && !(v.stockReason || '').trim()) {
+              setFormError('A stock adjustment reason is required for modified variant stock.');
+              return;
+            }
+          }
+          const seen = new Set();
+          const invalidIds = new Set<string>();
+          for (const v of variants) {
+            if (v.isActive) {
+              const key = getCanonicalAttributes(v.attributes);
+              if (key === null) {
+                invalidIds.add(v.id || v._tempId!);
+                setFormError('Variant attributes cannot be blank or contain duplicate normalized names.');
+              } else if (seen.has(key)) {
+                invalidIds.add(v.id || v._tempId!);
+                setFormError('Duplicate active variant combinations are not allowed.');
+              } else {
+                seen.add(key);
+              }
+            }
+          }
+
+          if (invalidIds.size > 0) {
+            setExpandedVariantIds(prev => new Set([...prev, ...invalidIds]));
+            return;
+          }
+          formData.append('variants', JSON.stringify(variants.map(v => ({
+            ...v,
+            target_stock: v.stockQuantity ? parseInt(v.stockQuantity, 10) : 0,
+            expected_stock: v.expectedStock,
+            stock_reason: v.stockReason,
+            compare_at_price: v.compareAtPrice ? parseFloat(v.compareAtPrice) : null,
+            mrp: v.mrp ? parseFloat(v.mrp) : null,
+            hsn_code: v.hsnCode ? v.hsnCode : null,
+            gst_rate: v.gstRate ? parseFloat(v.gstRate) : null,
+            cost_price: v.costPrice ? parseFloat(v.costPrice) : null,
+            price: parseFloat(v.price),
+            is_default: v.isDefault,
+            is_active: v.isActive,
+            weight_g: v.weight_g ? parseFloat(v.weight_g) : null,
+            length_cm: v.length_cm ? parseFloat(v.length_cm) : null,
+            width_cm: v.width_cm ? parseFloat(v.width_cm) : null,
+            height_cm: v.height_cm ? parseFloat(v.height_cm) : null,
+            is_fragile: v.isFragile,
+            moq: v.moq ? parseInt(v.moq, 10) : 1,
+            quantity_increment: v.quantityIncrement ? parseInt(v.quantityIncrement, 10) : 1,
+            unit_of_sale: v.unitOfSale || 'piece',
+            pieces_per_unit: v.piecesPerUnit ? parseInt(v.piecesPerUnit, 10) : 1,
+            price_tiers: v.priceTiers.map(t => ({
+              min_quantity: parseInt(t.minQuantity, 10),
+              unit_price: parseFloat(t.unitPrice)
+            }))
+          }))));
+        }
+      }
+
+      const createAttempt =
+        !isImageRetryMode && !existingHydrated
+          ? (createAttemptRef.current ?? {
+              requestId: crypto.randomUUID(),
+              startedAtIso: new Date().toISOString(),
+              excludedProductIds: initialProducts.map((p) => p.id),
+            })
+          : null;
+
+      if (createAttempt) {
+        createAttemptRef.current = createAttempt;
+        formData.append('creationRequestId', createAttempt.requestId);
+      }
+
+      const submittedCategoryId = ((formData.get('categoryId') as string | null) || '').trim() || null;
+
+      const flowResult = await orchestrateProductSaveAndImages({
+        existingProduct: existingHydrated,
+        isImageOnlyRetry: isImageRetryMode,
+        altText: name,
+        oldSlug: editingProduct?.slug || null,
+        images,
+        deletedIds: deletedImageIds,
+        expectedSnapshot: expectedImageSnapshot,
+        saveProductMetadata: async () => {
+          const res = await saveProduct(formData);
+          if ('error' in res && res.error) {
+            return {
+              success: false,
+              error: res.error,
+              isAmbiguousCreate: 'isAmbiguousCreate' in res ? Boolean(res.isAmbiguousCreate) : false,
+            };
+          }
+          return {
+            success: true,
+            productId: res.productId || '',
+            variantId: res.variantId || '',
+            slug: res.slug || slug,
+            sku: res.sku || '',
+            variants: res.variants || [],
+          };
+        },
+        uploadImage: async (item, productId) => {
+          setIsUploadingImages(true);
+          try {
+            return await uploadSingleManagedItem(item, productId);
+          } finally {
+            setIsUploadingImages(false);
+          }
+        },
+        onImageStateChange: (clientId, patch) => {
+          setImages((prev) =>
+            prev.map((img) =>
+              img.clientId === clientId
+                ? {
+                    ...img,
+                    uploadStatus: patch.uploadStatus,
+                    path: patch.path ?? img.path,
+                    errorMessage: patch.errorMessage,
+                  }
+                : img
+            )
+          );
+        },
+        attachImages: (params) => attachProductImagesAction(params),
+        reloadPersistedImages: (productId) => getProductImages(productId),
+        fromPersistedRecord: toExistingImageState,
+      });
+
+      if (flowResult.outcome === 'ambiguous_create') {
+        const activeAttempt = createAttempt ||
+          createAttemptRef.current || {
+            requestId: crypto.randomUUID(),
+            startedAtIso: new Date().toISOString(),
+            excludedProductIds: initialProducts.map((p) => p.id),
+          };
+        createAttemptRef.current = activeAttempt;
+        setAmbiguousCreate({
+          requestId: activeAttempt.requestId,
+          startedAtIso: activeAttempt.startedAtIso,
+          excludedProductIds: activeAttempt.excludedProductIds,
+          name: name.trim(),
+          baseSlug: generateSlug(name) || 'product',
+          productType,
+          categoryId: submittedCategoryId,
+          brand: brand.trim() || null,
+          material: material.trim() || null,
+          price: productType === 'simple' && priceInput ? Number(priceInput) : null,
+          variantCount: productType === 'variable' ? variants.length : 1,
+          message: flowResult.error,
+        });
+        setFormError(flowResult.error);
+        return;
+      }
+
+      if (flowResult.outcome === 'metadata_error') {
+        if (!existingHydrated) {
+          createAttemptRef.current = null;
+        }
+        setFormError(flowResult.error);
+        return;
+      }
+
+      if (flowResult.outcome === 'upload_failed_before_metadata') {
+        setImages(flowResult.images);
+        setFormError(flowResult.error);
+        return;
+      }
+
+      if (flowResult.outcome === 'image_recovery') {
+        createAttemptRef.current = null;
+        applyHydratedProductState(flowResult.hydratedProduct);
+        setImages(flowResult.images);
+        setDeletedImageIds(flowResult.deletedIds);
+        setExpectedImageSnapshot(flowResult.expectedSnapshot);
+        setImageOnlyRecovery({
+          stage: flowResult.stage,
+          message: flowResult.error,
+          isStaleEdit: flowResult.isStaleEdit,
+        });
+        setFormError(flowResult.error);
+        return;
+      }
+
+      revokeAllObjectUrls();
+      setImages([]);
+      setDeletedImageIds([]);
+      setExpectedImageSnapshot([]);
+      setImageOnlyRecovery(null);
+      setAmbiguousCreate(null);
+      createAttemptRef.current = null;
+      setImageValidationErrors([]);
+      if (flowResult.warning) {
+        setListFeedback({ type: 'warning', message: flowResult.warning });
+      }
+      startTransition(() => {
         setView('list');
         setEditingProduct(null);
-      }
-    });
+        router.refresh();
+      });
+    } finally {
+      isSubmittingRef.current = false;
+      setIsSubmittingSave(false);
+    }
   };
 
   return (
@@ -802,6 +1470,23 @@ export default function ProductsClient({
 
       {view === 'list' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+          {listFeedback && (
+            <div style={{
+              padding: '1rem',
+              borderRadius: '4px',
+              fontWeight: 500,
+              backgroundColor: listFeedback.type === 'error' ? '#FEE2E2' : listFeedback.type === 'warning' ? '#FEF3C7' : '#D1FAE5',
+              color: listFeedback.type === 'error' ? '#B91C1C' : listFeedback.type === 'warning' ? '#92400E' : '#065F46',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '1rem'
+            }}>
+              <span>{listFeedback.message}</span>
+              <button type="button" onClick={() => setListFeedback(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit', fontWeight: 700 }}>×</button>
+            </div>
+          )}
+
           <div className="surface" style={{ padding: '1.5rem', display: 'flex', gap: '1rem', flexWrap: 'wrap', alignItems: 'center' }}>
             <input
               type="text"
@@ -823,6 +1508,7 @@ export default function ProductsClient({
               <option value="">All Statuses</option>
               <option value="active">Active</option>
               <option value="draft">Draft</option>
+              <option value="archived">Archived</option>
             </select>
           </div>
 
@@ -842,10 +1528,18 @@ export default function ProductsClient({
               </thead>
               <tbody>
                 {filteredProducts.length === 0 ? (
-                  <tr><td colSpan={7} style={{ padding: '2rem', textAlign: 'center' }}>No products found matching filters.</td></tr>
+                  <tr><td colSpan={8} style={{ padding: '2rem', textAlign: 'center' }}>No products found matching filters.</td></tr>
                 ) : (
-                  filteredProducts.map((product: Product) => (
-                    <tr key={product.id} style={{ borderBottom: '1px solid var(--color-border)' }}>
+                  filteredProducts.map((product: Product) => {
+                    const isArchived = Boolean(product.archived_at);
+                    const eligibility = product.deletionEligibility;
+                    const canPermanentlyDelete = Boolean(eligibility?.eligible);
+                    const eligibilityReasons = eligibility?.reasons?.length
+                      ? eligibility.reasons.join(' ')
+                      : 'Protected by stock or historical records.';
+
+                    return (
+                    <tr key={product.id} style={{ borderBottom: '1px solid var(--color-border)', opacity: isArchived ? 0.85 : 1 }}>
                       <td style={{ padding: '1rem', display: 'flex', alignItems: 'center', gap: '1rem' }}>
                         <div style={{ width: '40px', height: '40px', borderRadius: '4px', overflow: 'hidden', backgroundColor: 'var(--color-bg-cream)', flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                           {product.featuredImage ? (
@@ -876,22 +1570,143 @@ export default function ProductsClient({
                         })()}
                       </td>
                       <td style={{ padding: '1rem' }}>
-                        <span style={{
-                          padding: '0.25rem 0.5rem', borderRadius: '999px', fontSize: '0.75rem', fontWeight: 600,
-                          backgroundColor: product.is_active ? '#D1FAE5' : '#FEE2E2', color: product.is_active ? '#065F46' : '#991B1B'
-                        }}>
-                          {product.is_active ? 'Active' : 'Draft'}
-                        </span>
+                        {isArchived ? (
+                          <span style={{
+                            padding: '0.25rem 0.5rem', borderRadius: '999px', fontSize: '0.75rem', fontWeight: 600,
+                            backgroundColor: '#E5E7EB', color: '#374151'
+                          }} title={`Archived on ${new Date(product.archived_at!).toLocaleString()}`}>
+                            Archived
+                          </span>
+                        ) : (
+                          <span style={{
+                            padding: '0.25rem 0.5rem', borderRadius: '999px', fontSize: '0.75rem', fontWeight: 600,
+                            backgroundColor: product.is_active ? '#D1FAE5' : '#FEE2E2', color: product.is_active ? '#065F46' : '#991B1B'
+                          }}>
+                            {product.is_active ? 'Active' : 'Draft'}
+                          </span>
+                        )}
                       </td>
                       <td style={{ padding: '1rem' }}>
-                        <button onClick={() => handleEdit(product)} className="btn btn-secondary" style={{ padding: '0.25rem 0.75rem', fontSize: '0.75rem' }}>Edit</button>
+                        <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                          <button type="button" onClick={() => handleEdit(product)} disabled={isMutating} className="btn btn-secondary" style={{ padding: '0.25rem 0.65rem', fontSize: '0.75rem' }}>Edit</button>
+                          {!isArchived ? (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDialog({ mode: 'archive', product })}
+                              disabled={isMutating}
+                              className="btn btn-secondary"
+                              style={{ padding: '0.25rem 0.65rem', fontSize: '0.75rem' }}
+                            >
+                              Archive
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleRestore(product)}
+                              disabled={isMutating}
+                              className="btn btn-secondary"
+                              style={{ padding: '0.25rem 0.65rem', fontSize: '0.75rem', color: '#065F46', borderColor: '#A7F3D0' }}
+                            >
+                              {mutatingProductId === product.id ? 'Restoring...' : 'Restore'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => canPermanentlyDelete && setConfirmDialog({ mode: 'delete', product })}
+                            disabled={isMutating || !canPermanentlyDelete}
+                            title={canPermanentlyDelete ? 'Eligible for permanent deletion' : eligibilityReasons}
+                            style={{
+                              padding: '0.25rem 0.65rem',
+                              fontSize: '0.75rem',
+                              borderRadius: '4px',
+                              border: canPermanentlyDelete ? '1px solid #FCA5A5' : '1px solid #E5E7EB',
+                              backgroundColor: canPermanentlyDelete ? '#FEE2E2' : '#F9FAFB',
+                              color: canPermanentlyDelete ? '#B91C1C' : '#9CA3AF',
+                              cursor: canPermanentlyDelete && !isMutating ? 'pointer' : 'not-allowed',
+                              fontWeight: 500
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                        <div style={{ fontSize: '0.7rem', color: canPermanentlyDelete ? '#065F46' : 'var(--color-text-muted)', marginTop: '0.3rem', maxWidth: '240px', lineHeight: 1.3 }}>
+                          {canPermanentlyDelete
+                            ? 'Unused draft: eligible for permanent deletion.'
+                            : `Cannot delete permanently: ${eligibilityReasons}`}
+                        </div>
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>
           </div>
+
+          {confirmDialog && (
+            <div style={{
+              position: 'fixed', inset: 0, backgroundColor: 'rgba(0, 0, 0, 0.5)',
+              display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem'
+            }}>
+              <div className="surface" style={{ maxWidth: '480px', width: '100%', padding: '1.5rem', backgroundColor: 'white', borderRadius: '8px' }}>
+                {confirmDialog.mode === 'archive' ? (
+                  <>
+                    <h3 style={{ margin: '0 0 0.75rem 0', color: 'var(--color-primary-dark)' }}>
+                      Archive Product (Reversible)
+                    </h3>
+                    <p style={{ margin: '0 0 0.75rem 0', fontSize: '0.9rem', lineHeight: 1.5 }}>
+                      Are you sure you want to archive <strong>{confirmDialog.product.name}</strong> ({confirmDialog.product.sku})?
+                    </p>
+                    <p style={{ margin: '0 0 1.25rem 0', fontSize: '0.85rem', color: 'var(--color-text-muted)', lineHeight: 1.5, backgroundColor: '#F9FAFB', padding: '0.75rem', borderRadius: '4px', border: '1px solid var(--color-border)' }}>
+                      Archiving sets the product inactive and moves it to the <strong>Archived</strong> filter. All SKUs, stock quantities, inventory movements, orders, pricing, taxes, wholesale rules, and images are preserved and can be restored anytime.
+                    </p>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem' }}>
+                      <button type="button" className="btn btn-secondary" onClick={() => setConfirmDialog(null)} disabled={isMutating}>
+                        Cancel
+                      </button>
+                      <button type="button" className="btn btn-primary" onClick={handleArchiveConfirm} disabled={isMutating}>
+                        {isMutating ? 'Archiving...' : 'Confirm Archive'}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <h3 style={{ margin: '0 0 0.75rem 0', color: '#B91C1C' }}>
+                      Permanently Delete Product (Irreversible)
+                    </h3>
+                    <p style={{ margin: '0 0 0.75rem 0', fontSize: '0.9rem', lineHeight: 1.5 }}>
+                      Are you sure you want to permanently delete <strong>{confirmDialog.product.name}</strong> ({confirmDialog.product.sku})?
+                    </p>
+                    <p style={{ margin: '0 0 1.25rem 0', fontSize: '0.85rem', color: '#991B1B', lineHeight: 1.5, backgroundColor: '#FEE2E2', padding: '0.75rem', borderRadius: '4px', border: '1px solid #FCA5A5' }}>
+                      <strong>Warning: This action cannot be undone.</strong> The product, its variants, wholesale tiers, cost records, and any unshared product images will be permanently removed. Its SKU will never be reused.
+                    </p>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem' }}>
+                      <button type="button" className="btn btn-secondary" onClick={() => setConfirmDialog(null)} disabled={isMutating}>
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handlePermanentDeleteConfirm}
+                        disabled={isMutating}
+                        style={{
+                          padding: '0.5rem 1rem',
+                          borderRadius: '4px',
+                          border: 'none',
+                          backgroundColor: '#B91C1C',
+                          color: 'white',
+                          fontWeight: 600,
+                          cursor: isMutating ? 'not-allowed' : 'pointer',
+                          opacity: isMutating ? 0.7 : 1
+                        }}
+                      >
+                        {isMutating ? 'Deleting...' : 'Permanently Delete'}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -901,13 +1716,85 @@ export default function ProductsClient({
             {view === 'add' ? 'Add New Product' : 'Edit Product'}
           </h2>
 
+          {editingProduct?.archived_at && (
+            <div style={{ backgroundColor: '#F3F4F6', color: '#374151', padding: '1rem', borderRadius: '4px', marginBottom: '1.5rem', border: '1px solid #D1D5DB', fontSize: '0.9rem' }}>
+              <strong>Archived Product:</strong> This product is currently archived and cannot be activated until it is restored from the product list.
+            </div>
+          )}
+
+          {ambiguousCreate && (
+            <div style={{ backgroundColor: '#FEF3C7', color: '#92400E', border: '1px solid #F59E0B', padding: '1rem', borderRadius: '4px', marginBottom: '1.5rem' }}>
+              <div style={{ fontWeight: 600, marginBottom: '0.5rem' }}>
+                Product Creation Confirmation Required
+              </div>
+              <p style={{ margin: '0 0 0.75rem 0', fontSize: '0.875rem' }}>{ambiguousCreate.message}</p>
+              <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleVerifyAmbiguousCreate}
+                  disabled={isSaveBusy}
+                >
+                  Verify Saved Product
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleCancel}
+                  disabled={isSaveBusy}
+                >
+                  Return to Products List
+                </button>
+              </div>
+            </div>
+          )}
+
+          {imageOnlyRecovery && editingProduct && (
+            <div style={{ backgroundColor: '#EFF6FF', color: '#1E3A8A', border: '1px solid #93C5FD', padding: '1rem', borderRadius: '4px', marginBottom: '1.5rem' }}>
+              <div style={{ fontWeight: 600, marginBottom: '0.35rem' }}>
+                Product Saved — Complete Image Saving ({editingProduct.sku || editingProduct.slug})
+              </div>
+              <p style={{ margin: '0 0 0.75rem 0', fontSize: '0.875rem' }}>
+                {imageOnlyRecovery.message}
+              </p>
+              <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+                <button
+                  type="submit"
+                  form="product-editor-form"
+                  className="btn btn-primary"
+                  disabled={isSaveBusy}
+                >
+                  {isUploadingImages ? 'Uploading Images...' : isSaveBusy ? 'Retrying...' : 'Retry Image Save Only'}
+                </button>
+                {imageOnlyRecovery.isStaleEdit && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={handleReloadLatestImages}
+                    disabled={isSaveBusy}
+                  >
+                    Reload Latest Images
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleCancel}
+                  disabled={isSaveBusy}
+                >
+                  Keep Product &amp; Return to List
+                </button>
+              </div>
+            </div>
+          )}
+
           {formError && (
             <div style={{ backgroundColor: '#FEE2E2', color: '#B91C1C', padding: '1rem', borderRadius: '4px', marginBottom: '1.5rem', fontWeight: 500 }}>
               {formError}
             </div>
           )}
 
-          <form style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }} onSubmit={handleSubmit}>
+          <form id="product-editor-form" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }} onSubmit={handleSubmit}>
             {editingProduct && <input type="hidden" name="id" value={editingProduct.id} />}
             {editingProduct && productType === 'simple' && <input type="hidden" name="variantId" value={editingProduct.variantId} />}
             {editingProduct && productType === 'simple' && <input type="hidden" name="expectedStock" value={editingProduct.stock_quantity} />}
@@ -938,7 +1825,7 @@ export default function ProductsClient({
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.5rem' }}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                 <label style={{ fontWeight: 500 }}>SKU *</label>
-                <input type="text" name="sku" defaultValue={editingProduct?.sku || 'Auto-generated upon saving'} readOnly style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px', backgroundColor: '#F3F4F6', color: '#6B7280' }} />
+                <input type="text" name="sku" value={editingProduct?.sku || 'Auto-generated upon saving'} readOnly style={{ padding: '0.75rem', border: '1px solid var(--color-border)', borderRadius: '4px', backgroundColor: '#F3F4F6', color: '#6B7280' }} />
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                 <label style={{ fontWeight: 500 }}>Category</label>
@@ -1556,36 +2443,276 @@ export default function ProductsClient({
               </div>
             )}
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', gridColumn: '1 / -1' }}>
-              <label style={{ fontWeight: 500 }}>Product Images (optional)</label>
-              <input type="file" accept="image/jpeg, image/png, image/webp, image/avif" multiple onChange={handleFileChange} ref={fileInputRef} style={{ display: 'block', marginBottom: '0.5rem' }} />
-              {images.length > 0 && (
-                <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', marginTop: '0.5rem' }}>
-                  {images.map((img, idx) => (
-                    <div key={img.id || img.preview} draggable onDragStart={(e) => handleDragStart(e, idx)} onDragOver={handleDragOver} onDrop={(e) => handleDrop(e, idx)} style={{ position: 'relative', width: '120px', height: '120px', border: primaryIndex === idx ? '2px solid var(--color-primary)' : '1px solid var(--color-border)', borderRadius: '4px', overflow: 'hidden', cursor: 'grab', opacity: draggedIndex === idx ? 0.5 : 1 }}>
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={img.preview} alt="preview" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                      <button type="button" onClick={() => removeImage(idx)} style={{ position: 'absolute', top: 4, right: 4, background: 'rgba(255,255,255,0.9)', color: '#B91C1C', border: '1px solid #B91C1C', borderRadius: '50%', width: '24px', height: '24px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '14px', fontWeight: 'bold' }}>×</button>
-                      <button type="button" onClick={() => setPrimaryIndex(idx)} style={{ position: 'absolute', bottom: 0, left: 0, right: 0, background: primaryIndex === idx ? 'var(--color-primary)' : 'rgba(0,0,0,0.6)', color: 'white', border: 'none', fontSize: '12px', padding: '4px', cursor: 'pointer' }}>
-                        {primaryIndex === idx ? 'Primary Image' : 'Set Primary'}
-                      </button>
-                    </div>
-                  ))}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', gridColumn: '1 / -1' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <label htmlFor="product-images-input" style={{ fontWeight: 500 }}>
+                  Product Images ({images.length}/{MAX_PRODUCT_IMAGES})
+                </label>
+                {images.some((img) => img.uploadStatus === 'failed') && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={handleRetryFailedUploads}
+                    disabled={isSaveBusy}
+                    style={{ padding: '0.25rem 0.75rem', fontSize: '0.8rem' }}
+                  >
+                    Retry Failed Uploads
+                  </button>
+                )}
+              </div>
+
+              <div
+                onDragOver={handleDropzoneDragOver}
+                onDragEnter={handleDropzoneDragOver}
+                onDragLeave={handleDropzoneDragLeave}
+                onDrop={handleDropzoneDrop}
+                style={{
+                  border: isDragOverDropzone ? '2px dashed var(--color-primary)' : '2px dashed var(--color-border)',
+                  backgroundColor: isDragOverDropzone ? 'var(--color-bg-cream)' : '#FAFAFA',
+                  borderRadius: '6px',
+                  padding: '1.25rem',
+                  textAlign: 'center',
+                  transition: 'border-color 0.15s ease, background-color 0.15s ease',
+                }}
+              >
+                <input
+                  id="product-images-input"
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  multiple
+                  onChange={handleFileChange}
+                  ref={fileInputRef}
+                  disabled={isSaveBusy || images.length >= MAX_PRODUCT_IMAGES}
+                  style={{ display: 'none' }}
+                />
+                <p style={{ margin: '0 0 0.5rem 0', fontSize: '0.9rem', fontWeight: 500 }}>
+                  Drag &amp; drop images here, or{' '}
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={isSaveBusy || images.length >= MAX_PRODUCT_IMAGES}
+                    style={{ padding: '0.3rem 0.75rem', fontSize: '0.85rem', marginLeft: '0.25rem' }}
+                  >
+                    Select Files
+                  </button>
+                </p>
+                <small style={{ color: 'var(--color-text-muted)' }}>
+                  Max {MAX_PRODUCT_IMAGES} images total, up to 5 MiB each. JPEG, PNG, and WebP only. First image is Primary.
+                </small>
+              </div>
+
+              {imageValidationErrors.length > 0 && (
+                <div
+                  role="alert"
+                  style={{
+                    backgroundColor: '#FEF3C7',
+                    color: '#92400E',
+                    border: '1px solid #F59E0B',
+                    borderRadius: '4px',
+                    padding: '0.75rem 1rem',
+                    fontSize: '0.85rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.25rem' }}>
+                    <strong>Some selected files were skipped:</strong>
+                    <button
+                      type="button"
+                      onClick={() => setImageValidationErrors([])}
+                      aria-label="Dismiss image validation messages"
+                      style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit', fontWeight: 700 }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                  <ul style={{ margin: 0, paddingLeft: '1.25rem' }}>
+                    {imageValidationErrors.map((err, i) => (
+                      <li key={i}>{err}</li>
+                    ))}
+                  </ul>
                 </div>
               )}
-              <small style={{ color: 'var(--color-text-muted)', marginTop: '0.25rem' }}>Max 10 files, 5MB each. Formats: JPEG, PNG, WebP, AVIF. Drag to reorder.</small>
+
+              {images.length > 0 && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(165px, 1fr))', gap: '0.85rem', marginTop: '0.25rem' }}>
+                  {images.map((img, idx) => {
+                    const isPrimary = idx === 0;
+                    const statusLabel =
+                      img.uploadStatus === 'existing'
+                        ? 'Saved'
+                        : img.uploadStatus === 'pending'
+                        ? 'Pending'
+                        : img.uploadStatus === 'uploading'
+                        ? 'Uploading...'
+                        : img.uploadStatus === 'uploaded'
+                        ? 'Uploaded'
+                        : 'Failed';
+                    const statusColors =
+                      img.uploadStatus === 'failed'
+                        ? { bg: '#FEE2E2', fg: '#B91C1C' }
+                        : img.uploadStatus === 'uploading'
+                        ? { bg: '#DBEAFE', fg: '#1D4ED8' }
+                        : img.uploadStatus === 'uploaded' || img.uploadStatus === 'existing'
+                        ? { bg: '#D1FAE5', fg: '#065F46' }
+                        : { bg: '#F3F4F6', fg: '#374151' };
+
+                    return (
+                      <div
+                        key={img.clientId}
+                        draggable={!isSaveBusy}
+                        onDragStart={(e) => handleDragStart(e, idx)}
+                        onDragOver={handleDragOver}
+                        onDrop={(e) => handleDrop(e, idx)}
+                        style={{
+                          border: isPrimary ? '2px solid var(--color-primary)' : '1px solid var(--color-border)',
+                          borderRadius: '6px',
+                          overflow: 'hidden',
+                          backgroundColor: 'white',
+                          opacity: draggedIndex === idx ? 0.5 : 1,
+                          display: 'flex',
+                          flexDirection: 'column',
+                        }}
+                      >
+                        <div style={{ position: 'relative', width: '100%', aspectRatio: '1 / 1', backgroundColor: 'var(--color-bg-cream)' }}>
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={img.preview}
+                            alt={`${name || 'Product'} preview ${idx + 1}`}
+                            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                          />
+                          <span
+                            style={{
+                              position: 'absolute',
+                              top: 6,
+                              left: 6,
+                              backgroundColor: statusColors.bg,
+                              color: statusColors.fg,
+                              fontSize: '0.7rem',
+                              fontWeight: 600,
+                              padding: '2px 6px',
+                              borderRadius: '999px',
+                            }}
+                          >
+                            {statusLabel}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => removeImage(idx)}
+                            disabled={isSaveBusy}
+                            aria-label={`Remove image ${idx + 1}`}
+                            title="Remove image"
+                            style={{
+                              position: 'absolute',
+                              top: 6,
+                              right: 6,
+                              background: 'rgba(255,255,255,0.92)',
+                              color: '#B91C1C',
+                              border: '1px solid #B91C1C',
+                              borderRadius: '50%',
+                              width: '24px',
+                              height: '24px',
+                              cursor: isSaveBusy ? 'not-allowed' : 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              fontSize: '14px',
+                              fontWeight: 'bold',
+                            }}
+                          >
+                            ×
+                          </button>
+                          {isPrimary && (
+                            <span
+                              style={{
+                                position: 'absolute',
+                                bottom: 6,
+                                left: 6,
+                                backgroundColor: 'var(--color-primary)',
+                                color: 'white',
+                                fontSize: '0.7rem',
+                                fontWeight: 600,
+                                padding: '2px 7px',
+                                borderRadius: '4px',
+                              }}
+                            >
+                              Primary (#1)
+                            </span>
+                          )}
+                        </div>
+
+                        <div style={{ padding: '0.5rem', display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.75rem' }}>
+                          {img.errorMessage && (
+                            <div style={{ color: '#B91C1C', fontSize: '0.7rem', lineHeight: 1.3 }}>
+                              {img.errorMessage}
+                            </div>
+                          )}
+                          <div style={{ display: 'flex', gap: '0.25rem', alignItems: 'center' }}>
+                            <button
+                              type="button"
+                              onClick={() => moveImageBy(idx, -1)}
+                              disabled={isSaveBusy || idx === 0}
+                              aria-label={`Move image ${idx + 1} up`}
+                              className="btn btn-secondary"
+                              style={{ padding: '0.2rem 0.45rem', fontSize: '0.72rem' }}
+                            >
+                              ↑ Up
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => moveImageBy(idx, 1)}
+                              disabled={isSaveBusy || idx === images.length - 1}
+                              aria-label={`Move image ${idx + 1} down`}
+                              className="btn btn-secondary"
+                              style={{ padding: '0.2rem 0.45rem', fontSize: '0.72rem' }}
+                            >
+                              ↓ Down
+                            </button>
+                            {!isPrimary && (
+                              <button
+                                type="button"
+                                onClick={() => setPrimaryImageAt(idx)}
+                                disabled={isSaveBusy}
+                                aria-label={`Set image ${idx + 1} as primary`}
+                                className="btn btn-secondary"
+                                style={{ padding: '0.2rem 0.45rem', fontSize: '0.72rem', marginLeft: 'auto' }}
+                              >
+                                Primary
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <input type="checkbox" id="isActive" name="isActive" defaultChecked={editingProduct ? editingProduct.is_active : true} style={{ width: '1rem', height: '1rem' }} />
-              <label htmlFor="isActive" style={{ fontWeight: 500 }}>Product is active and visible on store</label>
+              <input
+                type="checkbox"
+                id="isActive"
+                name="isActive"
+                defaultChecked={editingProduct ? (!editingProduct.archived_at && editingProduct.is_active) : true}
+                disabled={Boolean(editingProduct?.archived_at)}
+                style={{ width: '1rem', height: '1rem' }}
+              />
+              <label htmlFor="isActive" style={{ fontWeight: 500, color: editingProduct?.archived_at ? 'var(--color-text-muted)' : undefined }}>
+                Product is active and visible on store{editingProduct?.archived_at ? ' (Disabled while archived — restore first)' : ''}
+              </label>
             </div>
 
             <div style={{ display: 'flex', gap: '1rem', marginTop: '1rem' }}>
-              <button type="submit" className="btn btn-primary" disabled={isPending} style={{ opacity: isPending ? 0.7 : 1 }}>
-                {isPending ? 'Saving...' : 'Save Product'}
+              <button type="submit" className="btn btn-primary" disabled={isSaveBusy || Boolean(ambiguousCreate)} style={{ opacity: isSaveBusy || ambiguousCreate ? 0.7 : 1 }}>
+                {isUploadingImages
+                  ? 'Uploading Images...'
+                  : isSaveBusy
+                  ? 'Saving...'
+                  : imageOnlyRecovery
+                  ? 'Retry Image Save Only'
+                  : 'Save Product'}
               </button>
-              <button type="button" className="btn btn-secondary" onClick={handleCancel} disabled={isPending}>
+              <button type="button" className="btn btn-secondary" onClick={handleCancel} disabled={isSaveBusy}>
                 Cancel
               </button>
             </div>

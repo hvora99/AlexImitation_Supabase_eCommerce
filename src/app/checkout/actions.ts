@@ -1,6 +1,11 @@
 'use server';
 
 import { getCartVariants } from '@/app/cart/actions';
+import {
+  evaluateIdempotentReplayPaymentSafety,
+  parseAcknowledgedReplayOrder,
+  toPaise,
+} from '@/lib/shipping';
 import { createClient } from '@/utils/supabase/server';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
@@ -41,6 +46,50 @@ export async function placeOrderAction(
     if (!checkoutAttemptId) {
         return { error: 'Invalid checkout session.' };
     }
+
+    const confirmedQuoteRaw = formData.get('confirmedQuote') as string | null;
+    let confirmedQuote: {
+      config_version: number;
+      shipping_charge: number;
+      subtotal_amount: number;
+      total_amount: number;
+      quote_hash: string;
+    } | null = null;
+
+    if (confirmedQuoteRaw) {
+      try {
+        const parsed = JSON.parse(confirmedQuoteRaw);
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          typeof parsed.config_version === 'number' &&
+          Number.isInteger(parsed.config_version) &&
+          typeof parsed.shipping_charge === 'number' &&
+          Number.isFinite(parsed.shipping_charge) &&
+          typeof parsed.subtotal_amount === 'number' &&
+          Number.isFinite(parsed.subtotal_amount) &&
+          typeof parsed.total_amount === 'number' &&
+          Number.isFinite(parsed.total_amount) &&
+          typeof parsed.quote_hash === 'string' &&
+          parsed.quote_hash.length > 0
+        ) {
+          confirmedQuote = parsed;
+        }
+      } catch {
+        confirmedQuote = null;
+      }
+    }
+
+    if (!confirmedQuote) {
+      return {
+        error: 'Shipping quotation must be reviewed before placing your order. Please refresh the order summary.',
+        quoteChanged: true,
+      };
+    }
+
+    const acknowledgedReplay = parseAcknowledgedReplayOrder(
+      formData.get('acknowledgedReplayOrder') as string | null
+    );
 
     const name = formData.get('name') as string;
     const phone = formData.get('phone') as string;
@@ -168,17 +217,47 @@ export async function placeOrderAction(
         addressId = addressData.id;
     }
 
-    const { data: rpcData, error: rpcError } = await supabase.rpc('initiate_checkout', {
+    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (!supabaseUrl || !serviceRoleKey) {
+      return { error: 'Checkout configuration error. Please contact support.' };
+    }
+
+    const supabaseAdmin = createSupabaseClient(supabaseUrl, serviceRoleKey);
+
+    const { data: rpcData, error: rpcError } = await supabaseAdmin.rpc('initiate_checkout_v2', {
       p_customer_id: user.id,
       p_idempotency_key: checkoutAttemptId,
       p_shipping_address_id: addressId,
       p_billing_address_id: addressId,
-      p_items: rpcPayload
+      p_items: rpcPayload,
+      p_expected_quote: confirmedQuote,
     });
 
     if (rpcError) {
       console.error('Checkout RPC error:', rpcError.message);
-      if (rpcError.message.includes('Insufficient stock')) {
+      if (rpcError.message.includes('Checkout quote is stale')) {
+        return {
+          error: 'Shipping rates, product weights, or item prices changed before order creation. Please review the updated total and try again.',
+          quoteChanged: true,
+        };
+      }
+      if (
+        rpcError.message.includes('missing valid weight') ||
+        rpcError.message.includes('Shipping calculation unavailable')
+      ) {
+        return {
+          error: rpcError.message,
+          quoteChanged: true,
+        };
+      }
+      if (rpcError.message.includes('unavailable')) {
+        return {
+          error: 'Some items in your cart are no longer available.',
+          quoteChanged: true,
+        };
+      }
+      if (rpcError.message.includes('Insufficient')) {
         return { error: 'Some items in your cart do not have enough stock available.' };
       }
       if (rpcError.message.includes('conflicting checkout details')) {
@@ -187,12 +266,22 @@ export async function placeOrderAction(
       return { error: 'Failed to place order due to a transaction issue.' };
     }
 
-    const internalOrderId = rpcData.order_id;
+    const replaySafety = evaluateIdempotentReplayPaymentSafety({
+      rpcData: (rpcData && typeof rpcData === 'object' ? rpcData : {}) as Record<string, unknown>,
+      confirmedQuote,
+      acknowledgedReplay,
+    });
 
-    const supabaseAdmin = createSupabaseClient(
-        process.env.NEXT_PUBLIC_SUPABASE_URL!,
-        process.env.SUPABASE_SERVICE_ROLE_KEY!
-    );
+    if (!replaySafety.allowed) {
+      return {
+        error: replaySafety.error,
+        replayConfirmationRequired: replaySafety.replayConfirmationRequired,
+        ...(replaySafety.replayedOrder ? { replayedOrder: replaySafety.replayedOrder } : {}),
+      };
+    }
+
+    const internalOrderId = rpcData.order_id;
+    const expectedOrderPaise = toPaise(rpcData.total_amount);
 
     // Claim Razorpay order initialization
     const { data: claimData, error: claimError } = await supabaseAdmin.rpc('claim_razorpay_order_initialization', {
@@ -204,6 +293,10 @@ export async function placeOrderAction(
     if (claimError || !claimData) {
         console.error('Initialization claim error:', claimError);
         return { error: 'Failed to initialize payment.' };
+    }
+
+    if (expectedOrderPaise === null || claimData.amount_paise !== expectedOrderPaise) {
+        return { error: 'Payment amount mismatch with persisted order total. Please refresh checkout.' };
     }
 
     let rzpOrderId = claimData.razorpay_order_id;

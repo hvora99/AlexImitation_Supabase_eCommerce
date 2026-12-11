@@ -4,6 +4,10 @@ import { getProductsByIds } from '@/lib/data';
 import { createClient } from '@/utils/supabase/server';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { connection } from 'next/server';
+import { mapCartVariantDetails, type CartVariantDetails } from '@/lib/variant-mappers';
+import { parseShippingQuoteFromRpc, type ShippingQuote } from '@/lib/shipping';
+
+export type { CartVariantDetails, ShippingQuote };
 
 export async function getCartProducts(productIds: string[]) {
   if (!productIds || productIds.length === 0) {
@@ -19,26 +23,6 @@ function getAdminSupabase() {
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!url || !key) return null;
   return createSupabaseClient(url, key);
-}
-
-export interface CartVariantDetails {
-  variantId: string;
-  productId: string;
-  productName: string;
-  productSlug: string;
-  sku: string;
-  attributes: Record<string, string>;
-  price: number;
-  compareAtPrice: number | null;
-  stockQuantity: number;
-  productActive: boolean;
-  variantActive: boolean;
-  imageUrls: string[];
-  moq: number;
-  quantityIncrement: number;
-  unitOfSale: string;
-  piecesPerUnit: number;
-  priceTiers: { minQuantity: number; unitPrice: number }[];
 }
 
 export async function getCartVariants(variantIds: string[]): Promise<{ data: CartVariantDetails[], error: string | null }> {
@@ -59,12 +43,16 @@ export async function getCartVariants(variantIds: string[]): Promise<{ data: Car
         attributes,
         price,
         compare_at_price,
+        mrp,
+        hsn_code,
+        gst_rate,
         stock_quantity,
         is_active,
         moq,
         quantity_increment,
         unit_of_sale,
         pieces_per_unit,
+        weight_g,
         product_variant_price_tiers (
           min_quantity,
           unit_price
@@ -73,6 +61,7 @@ export async function getCartVariants(variantIds: string[]): Promise<{ data: Car
           name,
           slug,
           is_active,
+          archived_at,
           product_images (url, display_order)
         )
       `)
@@ -117,37 +106,9 @@ export async function getCartVariants(variantIds: string[]): Promise<{ data: Car
       }
     }
 
-    const result = data.map((v: Record<string, unknown>) => {
-      const product = v.products as Record<string, unknown>;
-      const rawImages = (Array.isArray(product.product_images) ? product.product_images as Record<string, unknown>[] : []).sort(
-        (a, b) => (Number(a.display_order) || 0) - (Number(b.display_order) || 0)
-      );
-      const imageUrls = rawImages.map((img) => typeof img.url === 'string' ? signedUrlsMap[img.url] : null).filter(Boolean) as string[];
-
-      const tiers = (v.product_variant_price_tiers as Record<string, unknown>[]) || [];
-      return {
-        variantId: String(v.id),
-        productId: String(v.product_id),
-        productName: String(product.name),
-        productSlug: String(product.slug),
-        sku: String(v.sku),
-        attributes: (v.attributes as Record<string, string>) || {},
-        price: Number(v.price),
-        compareAtPrice: v.compare_at_price !== null ? Number(v.compare_at_price) : null,
-        stockQuantity: Number(v.stock_quantity),
-        productActive: Boolean(product.is_active),
-        variantActive: Boolean(v.is_active),
-        imageUrls,
-        moq: v.moq != null ? Number(v.moq) : 1,
-        quantityIncrement: v.quantity_increment != null ? Number(v.quantity_increment) : 1,
-        unitOfSale: v.unit_of_sale ? String(v.unit_of_sale) : 'piece',
-        piecesPerUnit: v.pieces_per_unit != null ? Number(v.pieces_per_unit) : 1,
-        priceTiers: tiers.map(t => ({
-          minQuantity: Number(t.min_quantity),
-          unitPrice: Number(t.unit_price)
-        }))
-      };
-    });
+    const result = data.map((v: Record<string, unknown>) =>
+      mapCartVariantDetails(v, signedUrlsMap)
+    );
 
     return { data: result, error: null };
   } catch (err: unknown) {
@@ -198,4 +159,43 @@ export async function migrateLegacyCartAction(legacyItems: {productId: string, q
    }
 
    return { items: newItems, messages };
+}
+
+export async function getShippingQuoteAction(
+  items: Array<{ productId: string; variantId: string; quantity: number }>
+): Promise<{ data: ShippingQuote | null; error: string | null }> {
+  await connection();
+
+  try {
+    const payload = (Array.isArray(items) ? items : [])
+      .filter(
+        (item) =>
+          item &&
+          typeof item.productId === 'string' &&
+          typeof item.variantId === 'string' &&
+          typeof item.quantity === 'number' &&
+          Number.isInteger(item.quantity) &&
+          item.quantity > 0
+      )
+      .map((item) => ({
+        product_id: item.productId,
+        variant_id: item.variantId,
+        quantity: item.quantity,
+      }));
+
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc('get_shipping_quote', {
+      p_items: payload,
+    });
+
+    if (error) {
+      console.error('Database error calculating shipping quote:', error.message);
+      return { data: null, error: 'Shipping calculation is currently unavailable.' };
+    }
+
+    return { data: parseShippingQuoteFromRpc(data), error: null };
+  } catch (err: unknown) {
+    console.error('Unexpected error calculating shipping quote:', err);
+    return { data: null, error: 'Shipping calculation is currently unavailable.' };
+  }
 }

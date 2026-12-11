@@ -1,9 +1,10 @@
 import 'server-only';
 import { createClient } from '@/utils/supabase/server';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
-import { Product, ProductVariant } from '@/types/product';
+import { Product } from '@/types/product';
 import { CATEGORIES, Category } from '@/config/categories';
 import { connection } from 'next/server';
+import { mapProductVariants } from './variant-mappers';
 
 function getAdminSupabase() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -18,39 +19,6 @@ function getAdminSupabase() {
   }
 
   return createSupabaseClient(url, key);
-}
-
-function mapProductVariants(rawVariants: Record<string, unknown>[]): ProductVariant[] {
-  return rawVariants.map(v => {
-    const tiers = (v.product_variant_price_tiers as Record<string, unknown>[]) || [];
-    return {
-      id: String(v.id),
-      productId: String(v.product_id),
-      sku: String(v.sku),
-      attributes: (v.attributes as Record<string, string>) || {},
-      price: Number(v.price),
-      compareAtPrice: v.compare_at_price !== null && v.compare_at_price !== undefined ? Number(v.compare_at_price) : undefined,
-      mrp: v.mrp !== null && v.mrp !== undefined ? Number(v.mrp) : undefined,
-      hsnCode: v.hsn_code ? String(v.hsn_code) : undefined,
-      gstRate: v.gst_rate !== null && v.gst_rate !== undefined ? Number(v.gst_rate) : undefined,
-      stockQuantity: Number(v.stock_quantity) || 0,
-      isDefault: Boolean(v.is_default),
-      isActive: Boolean(v.is_active),
-      weight_g: v.weight_g != null ? Number(v.weight_g) : undefined,
-      length_cm: v.length_cm != null ? Number(v.length_cm) : undefined,
-      width_cm: v.width_cm != null ? Number(v.width_cm) : undefined,
-      height_cm: v.height_cm != null ? Number(v.height_cm) : undefined,
-      is_fragile: Boolean(v.is_fragile),
-      moq: v.moq != null ? Number(v.moq) : 1,
-      quantity_increment: v.quantity_increment != null ? Number(v.quantity_increment) : 1,
-      unit_of_sale: v.unit_of_sale ? String(v.unit_of_sale) : 'piece',
-      pieces_per_unit: v.pieces_per_unit != null ? Number(v.pieces_per_unit) : 1,
-      price_tiers: tiers.map(t => ({
-        minQuantity: Number(t.min_quantity),
-        unitPrice: Number(t.unit_price)
-      }))
-    };
-  });
 }
 
 /**
@@ -107,6 +75,7 @@ export async function getActiveProducts(categorySlug?: string): Promise<{ data: 
         )
       `)
       .eq('is_active', true)
+      .is('archived_at', null)
       .order('created_at', { ascending: false });
 
     if (categorySlug) {
@@ -195,6 +164,9 @@ export async function getActiveProducts(categorySlug?: string): Promise<{ data: 
         sku: activeDefaultVariant.sku,
         price: activeDefaultVariant.price,
         compareAtPrice: activeDefaultVariant.compareAtPrice,
+        mrp: activeDefaultVariant.mrp,
+        hsn_code: activeDefaultVariant.hsn_code,
+        gst_rate: activeDefaultVariant.gst_rate,
         stockQuantity: activeDefaultVariant.stockQuantity,
 
         // New fields
@@ -264,6 +236,7 @@ export async function getActiveProductBySlug(slug: string): Promise<{ data: Prod
         )
       `)
       .eq('is_active', true)
+      .is('archived_at', null)
       .eq('slug', slug)
       .single();
 
@@ -346,6 +319,9 @@ export async function getActiveProductBySlug(slug: string): Promise<{ data: Prod
       sku: activeDefaultVariant.sku,
       price: activeDefaultVariant.price,
       compareAtPrice: activeDefaultVariant.compareAtPrice,
+      mrp: activeDefaultVariant.mrp,
+      hsn_code: activeDefaultVariant.hsn_code,
+      gst_rate: activeDefaultVariant.gst_rate,
       stockQuantity: activeDefaultVariant.stockQuantity,
 
       // New fields
@@ -411,7 +387,8 @@ export async function getProductsByIds(ids: string[]): Promise<{ data: Product[]
         )
       `)
       .in('id', ids)
-      .eq('is_active', true);
+      .eq('is_active', true)
+      .is('archived_at', null);
 
     if (error) {
       console.error('Database error fetching products by ids:', error.message);
@@ -488,6 +465,9 @@ export async function getProductsByIds(ids: string[]): Promise<{ data: Product[]
         sku: activeDefaultVariant.sku,
         price: activeDefaultVariant.price,
         compareAtPrice: activeDefaultVariant.compareAtPrice,
+        mrp: activeDefaultVariant.mrp,
+        hsn_code: activeDefaultVariant.hsn_code,
+        gst_rate: activeDefaultVariant.gst_rate,
         stockQuantity: activeDefaultVariant.stockQuantity,
 
         // New fields
